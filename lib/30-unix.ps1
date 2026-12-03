@@ -732,23 +732,37 @@ function Test-UxSameFile {
 }
 
 function Test-UxItemReparsePoint {
-    # True when the item is a reparse point (junction/symlink). Prefers the
-    # LinkType/Target properties (present on PowerShell 7; the lookup returns
-    # $null on 5.1 where they do not exist) and falls back to the ReparsePoint
-    # attribute, present on both generations. Never throws.
+    # True when the item is a reparse point (junction/symlink).
+    #
+    # Measure before trusting the property names: Windows reports LinkType and Target on
+    # EVERY FileSystemInfo, and Target is not reliably $null for an ordinary item, so a
+    # plain presence test marks everything as a link (it refused every recursive delete
+    # and every mv overwrite on the Windows CI legs). The ReparsePoint attribute is
+    # authoritative and exists on both PowerShell generations; the properties are used
+    # second, and only with a non-empty value. Never throws.
     param(
         $Item = $null
     )
     if ($null -eq $Item) { return $false }
     try {
-        $linkType = $Item.PSObject.Properties['LinkType']
-        if ($null -ne $linkType -and $null -ne $linkType.Value) { return $true }
-        $target = $Item.PSObject.Properties['Target']
-        if ($null -ne $target -and $null -ne $target.Value) { return $true }
-    } catch { }
-    try {
         $attributes = $Item.Attributes
         if ($null -ne $attributes -and ([string]$attributes) -match 'ReparsePoint') { return $true }
+    } catch { }
+    try {
+        $linkType = $Item.PSObject.Properties['LinkType']
+        if ($null -ne $linkType) {
+            $value = $linkType.Value
+            if ($null -ne $value -and ([string]$value) -ne '') { return $true }
+        }
+        $target = $Item.PSObject.Properties['Target']
+        if ($null -ne $target) {
+            $value = $target.Value
+            if ($null -ne $value) {
+                $count = 0
+                try { $count = @($value).Count } catch { $count = 0 }
+                if ($count -gt 0) { return $true }
+            }
+        }
     } catch { }
     return $false
 }

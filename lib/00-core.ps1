@@ -1004,16 +1004,30 @@ function Test-UxTreeSafeToRemove {
     )
 
     function Test-UxNodeReparse {
+        # Attribute first: Windows reports LinkType/Target on every FileSystemInfo and
+        # Target is not reliably $null for ordinary items, so a presence test marks the
+        # whole tree as links and every recursive delete refuses. The attribute is
+        # authoritative on both generations; the properties only count when non-empty.
         param($Node)
-        try {
-            $linkType = $Node.PSObject.Properties['LinkType']
-            if ($null -ne $linkType -and $null -ne $linkType.Value) { return $true }
-            $target = $Node.PSObject.Properties['Target']
-            if ($null -ne $target -and $null -ne $target.Value) { return $true }
-        } catch { }
         try {
             $attributes = $Node.Attributes
             if ($null -ne $attributes -and ([string]$attributes) -match 'ReparsePoint') { return $true }
+        } catch { }
+        try {
+            $linkType = $Node.PSObject.Properties['LinkType']
+            if ($null -ne $linkType) {
+                $value = $linkType.Value
+                if ($null -ne $value -and ([string]$value) -ne '') { return $true }
+            }
+            $target = $Node.PSObject.Properties['Target']
+            if ($null -ne $target) {
+                $value = $target.Value
+                if ($null -ne $value) {
+                    $count = 0
+                    try { $count = @($value).Count } catch { $count = 0 }
+                    if ($count -gt 0) { return $true }
+                }
+            }
         } catch { }
         return $false
     }

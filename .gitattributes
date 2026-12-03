@@ -1,0 +1,8 @@
+# Byte-identical checkouts on every host.
+#
+# manifest.json records the SHA-256 of the installed files, and install.ps1 verifies
+# them. Git for Windows defaults to core.autocrlf=true, which rewrites LF to CRLF on
+# checkout, so every hash mismatched on the Windows CI legs and the installer aborted
+# (42 cascading test failures on Windows PowerShell 5.1). Pin LF everywhere instead:
+# the checked-out bytes must equal the bytes that were hashed.
+* text=auto eol=lf

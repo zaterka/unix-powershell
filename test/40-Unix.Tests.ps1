@@ -85,6 +85,11 @@ BeforeAll {
 
     Set-Content -LiteralPath (Join-Path $script:Fx 'a.txt') -Value @('alpha', 'Beta', 'gamma')
     Set-Content -LiteralPath (Join-Path $script:Fx '.hidden.txt') -Value @('hidden')
+    # A leading dot is only the Unix convention; Windows needs the Hidden attribute for
+    # the same file to be excluded from a plain listing (ls -a maps to Get-ChildItem -Force).
+    if ($env:OS -eq 'Windows_NT') {
+        try { (Get-Item -LiteralPath (Join-Path $script:Fx '.hidden.txt') -Force).Attributes = 'Hidden' } catch { }
+    }
     Set-Content -LiteralPath (Join-Path $script:Fx '[brackets].txt') -Value @('one', 'two', 'three')
     Set-Content -LiteralPath (Join-Path $script:Fx '-weird.txt') -Value @('weird content')
     Set-Content -LiteralPath (Join-Path $script:Fx 'regex.txt') -Value @('aab', 'zzz')

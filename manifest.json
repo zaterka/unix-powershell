@@ -3,13 +3,13 @@
   "files": [
     {
       "path": "profile/profile.ps1",
-      "sha256": "7e1ba7ae3497cb983913bb18f56baa9c4afdb1db36d734d8ab745befd777cbf2",
-      "bytes": 16986
+      "sha256": "0755cca906181a2247e34413edd73b347345b9472fe1fb54e99cedf31d4208d4",
+      "bytes": 17600
     },
     {
       "path": "lib/00-core.ps1",
-      "sha256": "f0c48a7fd6ca7c6af8fe0d84c1dcb8ad49b4799d2c6a4a9f26b505d1f42ce077",
-      "bytes": 44701
+      "sha256": "0cd9d8c9bac13a6ccf19e78e1ab8fada05d07cd36f85a949a4884cdbe55173d6",
+      "bytes": 45366
     },
     {
       "path": "lib/05-args.ps1",
@@ -28,8 +28,8 @@
     },
     {
       "path": "lib/30-unix.ps1",
-      "sha256": "2c12747d2bc537a06d9893c4d7d0d0f65d1c0ce7990edc85ad4cd653c8f38045",
-      "bytes": 90742
+      "sha256": "6d86686e1a4f570b704a6f6fb5e981871f0a3fc5f35ee76bc74eda626fd79304",
+      "bytes": 91296
     },
     {
       "path": "lib/40-commands.ps1",

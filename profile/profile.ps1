@@ -247,7 +247,18 @@ try {
             } catch { }
         }
 
-        # 9b-2. opted in: drop the stock alias, but only when our replacement is in place.
+        # 9b-2a. opted in alias un-shadowing (curl/wget/type): removing a stock alias
+        # from inside Remove-UxShadowedCommands only hides it in that function's scope
+        # when the host marks it AllScope (it does for `type` on Windows PowerShell 5.1),
+        # so the removal has to be repeated here, at the top level of the profile.
+        foreach ($uxExtraName in @($uxUnshadowNames)) {
+            try {
+                if ($uxExtraName -eq '') { continue }
+                Remove-Item -LiteralPath ('Alias:' + $uxExtraName) -Force -ErrorAction SilentlyContinue
+            } catch { }
+        }
+
+        # 9b-2b. opted in: drop the stock alias, but only when our replacement is in place.
         foreach ($uxRemName in @($uxActiveNames)) {
             try {
                 if (-not (Test-Path -LiteralPath ('Function:' + $uxRemName))) { continue }

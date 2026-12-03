@@ -54,12 +54,17 @@ BeforeAll {
         $exe = script:Get-HostExecutable
         $savedHome = $env:HOME
         $savedUserProfile = $env:USERPROFILE
+        $savedXdgConfig = $env:XDG_CONFIG_HOME
         $code = -1
         $output = ''
         try {
             if ($HomePath) {
                 $env:HOME = $HomePath
                 $env:USERPROFILE = $HomePath
+                # PowerShell on Unix derives $PROFILE from XDG_CONFIG_HOME when it is set
+                # (GitHub's runners inherit one). Pin it inside the fake home so the child
+                # writes where the test looks, on every host.
+                $env:XDG_CONFIG_HOME = Join-Path $HomePath '.config'
             }
             $output = (& $exe -NoProfile -File @Arguments 2>&1 | Out-String)
             $code = $LASTEXITCODE
@@ -67,6 +72,7 @@ BeforeAll {
         finally {
             $env:HOME = $savedHome
             $env:USERPROFILE = $savedUserProfile
+            $env:XDG_CONFIG_HOME = $savedXdgConfig
         }
         return [pscustomobject]@{ ExitCode = $code; Output = $output }
     }
@@ -297,12 +303,14 @@ Describe 'Activation gate after a real install' -Skip:(-not $uxTestHasManifest) 
             $exe = script:Get-HostExecutable
             $savedHome = $env:HOME
             $savedUserProfile = $env:USERPROFILE
+            $savedXdgConfig = $env:XDG_CONFIG_HOME
             $code = -1
             $output = ''
             try {
                 if ($HomePath) {
                     $env:HOME = $HomePath
                     $env:USERPROFILE = $HomePath
+                    $env:XDG_CONFIG_HOME = Join-Path $HomePath '.config'
                 }
                 $output = (& $exe -Command $CommandText 2>&1 | Out-String)
                 $code = $LASTEXITCODE
@@ -310,6 +318,7 @@ Describe 'Activation gate after a real install' -Skip:(-not $uxTestHasManifest) 
             finally {
                 $env:HOME = $savedHome
                 $env:USERPROFILE = $savedUserProfile
+                $env:XDG_CONFIG_HOME = $savedXdgConfig
             }
             return [pscustomobject]@{ ExitCode = $code; Output = $output }
         }
