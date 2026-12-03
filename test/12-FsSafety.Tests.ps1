@@ -106,9 +106,11 @@ BeforeAll {
 
     function script:Remove-UxFsSafetyLink {
         # Removes a directory link (never -Recurse: that is the very thing the
-        # helpers under test must not do to a reparse point).
+        # helpers under test must not do to a reparse point). Empty paths are a no-op:
+        # a fixture whose link creation was skipped still calls this in cleanup.
         param([string]$LinkPath)
-        Remove-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $LinkPath -or $LinkPath -eq '') { return }
+        try { Remove-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     function script:Restore-UxFsSafetyState {
@@ -131,10 +133,16 @@ AfterAll {
     Remove-Item -LiteralPath $script:DeepRoot -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($dir in @($script:LinkTree, $script:CycleReal, $script:CycleTree)) {
         foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+            # Attribute first: Windows reports LinkType on every item, so the presence
+            # test alone would treat ordinary files as links here too.
             $isLink = $false
-            $linkType = $entry.PSObject.Properties['LinkType']
-            if ($null -ne $linkType -and $null -ne $linkType.Value) { $isLink = $true }
-            if (-not $isLink -and ([string]$entry.Attributes) -match 'ReparsePoint') { $isLink = $true }
+            if (([string]$entry.Attributes) -match 'ReparsePoint') { $isLink = $true }
+            if (-not $isLink) {
+                try {
+                    $linkType = $entry.PSObject.Properties['LinkType']
+                    if ($null -ne $linkType -and $null -ne $linkType.Value -and ([string]$linkType.Value) -ne '') { $isLink = $true }
+                } catch { }
+            }
             if ($isLink) { Remove-Item -LiteralPath ([string]$entry.FullName) -Force -ErrorAction SilentlyContinue }
         }
     }

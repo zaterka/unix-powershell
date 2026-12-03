@@ -244,6 +244,22 @@ try {
                 if (-not $uxGateFile.StartsWith($uxGateRootPrefix, 'OrdinalIgnoreCase') -and
                     -not $uxGateFile.StartsWith(($uxRoot + [string][char]92), 'OrdinalIgnoreCase')) { continue }
                 Remove-Item -LiteralPath ('Function:' + $uxGatedName) -Force -ErrorAction SilentlyContinue
+                # A dot-sourced function REPLACES what was there (Windows PowerShell 5.1
+                # defines mkdir as a function), so deleting ours can leave the name with
+                # nothing at all. Step 4 snapshotted the original; put it back.
+                try {
+                    if ($null -ne $uxRemState -and $uxRemState.Value -is [hashtable] -and $uxRemState.Value.ContainsKey('AliasBackup')) {
+                        foreach ($uxRestore in @($uxRemState.Value['AliasBackup'])) {
+                            if ($null -eq $uxRestore) { continue }
+                            if ([string]$uxRestore['Name'] -ne $uxGatedName) { continue }
+                            if ([string]$uxRestore['CommandType'] -eq 'Function' -and $null -ne $uxRestore['ScriptBlock']) {
+                                Set-Item -Path ('Function:\global:' + $uxGatedName) -Value $uxRestore['ScriptBlock'] -ErrorAction SilentlyContinue
+                            } elseif ([string]$uxRestore['CommandType'] -eq 'Alias' -and [string]$uxRestore['Definition'] -ne '') {
+                                Set-Alias -Name $uxGatedName -Value ([string]$uxRestore['Definition']) -Scope Global -ErrorAction SilentlyContinue
+                            }
+                        }
+                    }
+                } catch { }
             } catch { }
         }
 
@@ -336,4 +352,4 @@ Remove-Variable -Name 'uxScriptStart', 'uxErrorPrefix', 'uxLoadedFlag', 'uxExist
     'uxSnap', 'uxFnName', 'uxFnItem', 'uxAlready', 'uxExisting', 'uxRemoveNames', 'uxExtraNames',
     'uxRemState', 'uxRemName', 'uxExtraName', 'uxFnFile', 'uxActiveNames', 'uxUnshadowNames',
     'uxGateState', 'uxReplaceNames', 'uxGatedNames', 'uxGatedName', 'uxGateItem', 'uxGateFile',
-    'uxGatedOff', 'uxTotalWrappers', 'uxBannerText', 'uxGateRootPrefix' -ErrorAction SilentlyContinue
+    'uxGatedOff', 'uxTotalWrappers', 'uxBannerText', 'uxGateRootPrefix', 'uxRestore' -ErrorAction SilentlyContinue

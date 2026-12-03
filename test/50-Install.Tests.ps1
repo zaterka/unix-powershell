@@ -66,8 +66,19 @@ BeforeAll {
                 # writes where the test looks, on every host.
                 $env:XDG_CONFIG_HOME = Join-Path $HomePath '.config'
             }
-            $output = (& $exe -NoProfile -File @Arguments 2>&1 | Out-String)
-            $code = $LASTEXITCODE
+            # The installer reports failures on stderr. Under the suite's
+            # $ErrorActionPreference = 'Stop', merging stderr through 2>&1 turns those
+            # records into a terminating error on Windows, so the test would fail instead
+            # of reading the exit code it is asserting on.
+            $savedEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $output = (& $exe -NoProfile -File @Arguments 2>&1 | Out-String)
+                $code = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $savedEap
+            }
         }
         finally {
             $env:HOME = $savedHome
@@ -312,8 +323,15 @@ Describe 'Activation gate after a real install' -Skip:(-not $uxTestHasManifest) 
                     $env:USERPROFILE = $HomePath
                     $env:XDG_CONFIG_HOME = Join-Path $HomePath '.config'
                 }
-                $output = (& $exe -Command $CommandText 2>&1 | Out-String)
-                $code = $LASTEXITCODE
+                $savedEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $output = (& $exe -Command $CommandText 2>&1 | Out-String)
+                    $code = $LASTEXITCODE
+                }
+                finally {
+                    $ErrorActionPreference = $savedEap
+                }
             }
             finally {
                 $env:HOME = $savedHome

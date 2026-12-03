@@ -759,9 +759,14 @@ Describe 'which, env, export, unset, ps and unzip' {
     }
 
     It 'which resolves a function' {
-        $out = @(& which ls)
+        # A dedicated name: `ls` is an alias on Windows and an Application on Linux, so
+        # the resolution order under test would differ per host.
+        if (-not (Test-Path -LiteralPath 'Function:\zzuxwhichprobe')) {
+            Set-Item -Path 'Function:\zzuxwhichprobe' -Value { 'probe' } -ErrorAction SilentlyContinue
+        }
+        $out = @(& (script:Get-UxUnixTestFunction 'which') zzuxwhichprobe)
 
-        [string]$out[0] | Should -Be 'ls: function'
+        [string]$out[0] | Should -Be 'zzuxwhichprobe: function'
         $LASTEXITCODE | Should -Be 0
     }
 
@@ -882,6 +887,9 @@ Describe 'rm: strict flags, -i and -WhatIf (F01)' {
     }
 
     It 'rm -i in a non-interactive host refuses, the file survives, exit 1' {
+        # Forced: on Windows a console-attached host reports "interactive" (documented
+        # divergence 12), so the condition has to be mocked rather than inherited.
+        Mock Test-UxInteractive { $false }
         $fixture = Join-Path $TestDrive 'rm-i-noint.txt'
         Set-Content -LiteralPath $fixture -Value 'keep me'
 
@@ -1276,6 +1284,7 @@ Describe 'mv: strict flags and the destination table (F02)' {
     }
 
     It 'mv -i in a non-interactive host refuses, nothing moved, exit 1' {
+        Mock Test-UxInteractive { $false }
         $src = Join-Path $TestDrive 'mv-i-noint.txt'
         Set-Content -LiteralPath $src -Value 'new'
         $dst = Join-Path $TestDrive 'mv-i-noint-dest.txt'

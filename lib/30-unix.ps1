@@ -691,8 +691,11 @@ function rm {
         }
 
         if ($ask) {
-            $answer = [string](Read-Host ("rm: remove '{0}'? [y/N]" -f $full))
-            if ($answer.ToLower() -notmatch '^(y|yes)$') {
+            # -match is case-insensitive and safe on an empty answer: a host that returns
+            # nothing from Read-Host (EOF, redirected input) must read as "no", not throw.
+            $answer = ''
+            try { $answer = [string](Read-Host ("rm: remove '{0}'? [y/N]" -f $full)) } catch { $answer = '' }
+            if ($answer -notmatch '^(y|yes)$') {
                 continue
             }
         }
@@ -983,8 +986,9 @@ function mv {
                         # GNU -i is force-with-prompt, not force-suppressed:
                         # an answer other than y/yes skips this source with
                         # exit 0.
-                        $answer = [string](Read-Host ("mv: overwrite '{0}'? [y/N]" -f $destination))
-                        if ($answer.ToLower() -notmatch '^(y|yes)$') {
+                        $answer = ''
+                        try { $answer = [string](Read-Host ("mv: overwrite '{0}'? [y/N]" -f $destination)) } catch { $answer = '' }
+                        if ($answer -notmatch '^(y|yes)$') {
                             continue
                         }
                     }
