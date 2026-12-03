@@ -1,28 +1,49 @@
 # Windows checklist - Windows PowerShell 5.1
 
-These are the claims this project could **not** verify automatically. The test suite runs on Linux
-`pwsh` in a container; Windows-only behaviour is gated behind an OS check and lands here instead, as
-a manual pass you run once on a real Windows machine.
+These are the claims that still need a real Windows machine. The test suite runs on a **blocking
+CI matrix** on every pull request: `windows-latest` + Windows PowerShell 5.1, `windows-latest` +
+`pwsh` 7 and `ubuntu-latest` + `pwsh` 7 (plus a separate pure-ASCII guard job). Items 1 and 4
+below are covered by that matrix and are kept here as a spot check on your own machine; the rest
+stay manual, because they depend on per-machine policy, the specific console host, or the local
+antivirus - things no CI image can stand in for.
 
 Everything below is copy-paste, uses no admin rights, and writes only inside your own
 `%USERPROFILE%`. The cleanup lines are included - please run them, and leave the home directory as
 you found it.
 
 **Run this checklist in `powershell.exe` (Windows PowerShell 5.1), not `pwsh`.** The whole point is
-the 5.1 baseline. The 7 items are:
+the 5.1 baseline. The 8 items are:
 
-| # | Item | Why it cannot be automated here |
-|---|---|---|
-| 1 | Clustered flags (`-rf`, `-la`, `-9`) reach `$args` in a **5.1** simple function | verified on 7.4 only |
-| 2 | `mkdir`/`md`/`rd`/`rmdir` are **functions** on 5.1, and snapshot/restore stays correct | 5.1-specific command shapes |
-| 3 | `$Host.UI.SupportsVirtualTerminal` behaves sanely in this console host | host- and image-specific |
-| 4 | `Remove-Item -Recurse` over a junction, and the drive-root refusal | 5.1 filesystem behaviour |
-| 5 | `Unblock-File` and the execution-policy tier actually observed | policy differs per machine |
-| 6 | Load under Constrained Language Mode with no `Import-Module` | policy-specific |
-| 7 | Real startup timing, including any antivirus filter driver | machine-specific |
+| # | Item | Why a real machine is still needed | CI |
+|---|---|---|---|
+| 1 | Clustered flags (`-rf`, `-la`, `-9`) reach `$args` in a **5.1** simple function | the suite runs on 5.1 in CI; this is a spot check | covered |
+| 2 | `mkdir`/`md`/`rd`/`rmdir` are **functions** on 5.1, and snapshot/restore stays correct | the stock 5.1 command shapes on your image | manual |
+| 3 | `$Host.UI.SupportsVirtualTerminal` behaves sanely in this console host | host- and image-specific | manual |
+| 4 | `Remove-Item -Recurse` over a junction, and the drive-root refusal | the wrapper's refusals are CI-tested on 5.1; the raw-cmdlet observation is not | covered (refusals) |
+| 5 | `Unblock-File` and the execution-policy tier actually observed | policy differs per machine | manual |
+| 6 | Load under Constrained Language Mode with no `Import-Module` | policy-specific | manual |
+| 7 | Real startup timing, including any antivirus filter driver | machine-specific | manual |
+| 8 | `-i` in a console-attached script still prompts (the documented false positive) | the check asks the host; CI has no console attached | manual |
 
 Record the result of each item at the end. If an item FAILs, the *what to do* line tells you whether
 it is a doc bug, an environment limit, or a stop-everything regression.
+
+### Setup - opt in the gated wrappers
+
+Items 1-4 and 8 drive the **gated** wrappers (`ls`, `cd`, `mkdir`, `rm`, `mv`, `find`, `kill`),
+which are native by default under the activation gate (README, *Activation*). Opt them in for the
+shell you will run the checklist in - set the variable **before the shell loads**, then confirm:
+
+```powershell
+# in the shell you start the checklist session from:
+$env:UX_SHADOW = 'ls,cd,mkdir,rm,mv,find,kill'
+# ... start the new shell, then in it:
+ux activation
+```
+
+**PASS.** `ux activation` reports 19 of 19 wrappers active, and its `gated` line is 0. If it does
+not, the variable was not set before load - set it in the parent (or in your terminal's environment)
+and start the shell again.
 
 ---
 
@@ -30,8 +51,9 @@ it is a doc bug, an environment limit, or a stop-everything regression.
 
 The whole Unix layer depends on one rule: a plain (non-advanced) function receives dash-prefixed
 tokens it does not declare, verbatim, in `$args`. An advanced function with `[CmdletBinding()]` does
-not - it fails parameter binding. This was verified on PowerShell 7.4 and is the reason every wrapper
-is a plain function, but it has never been executed on 5.1.
+not - it fails parameter binding. The CI matrix now runs the suite on `windows-latest` +
+Windows PowerShell 5.1, where the clustered-flag cases exercise the real wrappers, so this rule is
+verified on 5.1 automatically; this item remains as a spot check on your own machine.
 
 **Run.**
 
@@ -218,8 +240,10 @@ however, is a real bug - report it.
 This is the data-loss item. On Windows PowerShell 5.1, `Remove-Item -Recurse` has historically
 followed a junction or reparse point and deleted the **target's** contents. The `rm` wrapper therefore
 refuses a recursive delete that crosses a reparse point, and refuses drive roots and `$HOME`
-outright. Both refusals are the correct behaviour, and both need to be confirmed on the real
-filesystem.
+outright. Both refusals are the correct behaviour. The wrapper's refusals are now covered by the CI
+matrix (the 5.1 leg creates real junctions and asserts the refusals), so what remains manual here is
+recording what the **raw cmdlet** does on your own filesystem - that is host behaviour, not profile
+behaviour.
 
 **Run - the wrapper must refuse, and the data must survive.**
 
@@ -462,6 +486,62 @@ that combination is what the record is for.
 
 ---
 
+## 8. `-i` in a console-attached script still prompts (the documented false positive)
+
+`rm -i` and `mv -i` refuse to run in a non-interactive host (`-i needs an interactive host`, exit 1)
+instead of prompting and hanging. The refusal depends on `Test-UxInteractive`, which asks the host:
+it must be a `ConsoleHost` with a reachable `RawUI`. The documented limit (README, *Known
+divergences*): on Windows a **console-attached** `powershell -File` / `powershell -Command` run
+still answers "interactive", so `-i` can still prompt (and block) there. The refusal only fires
+where the host reports non-interactive: CI, services, scheduled tasks, redirected I/O. This item
+confirms the false positive is present where the docs say it is, and that the interactive path
+still asks.
+
+**Run - the interactive console (this checklist session).**
+
+```powershell
+$t8 = Join-Path $HOME 'ux-interactive-test'
+New-Item -ItemType Directory -Path $t8 -Force | Out-Null
+'scratch' | Set-Content -Path (Join-Path $t8 'scratch.txt')
+rm -i (Join-Path $t8 'scratch.txt')
+```
+
+**PASS.** `rm` prints `rm: remove 'C:\Users\<you>\ux-interactive-test\scratch.txt'? [y/N]` and
+**waits for an answer**. Answer `n` - the operand is skipped and nothing is deleted
+(`Test-Path` of the file still prints `True`).
+
+**Run - a console-attached `-File` script (the false positive).**
+
+```powershell
+# save this as .\scratch-i.ps1 next to your notes:
+rm -i (Join-Path $HOME 'ux-interactive-test\scratch.txt')
+```
+
+```powershell
+# no -NoProfile: the profile loads in the child, and it inherits UX_SHADOW,
+# so rm is the wrapper there too
+powershell -File .\scratch-i.ps1
+```
+
+**PASS.** The child **prompts** (`rm: remove ...? [y/N]`) and waits, instead of printing
+`rm: -i needs an interactive host; nothing was removed`. That is the documented Windows false
+positive: a console-attached script run looks interactive, so `-i` can block there. Answer `n`.
+
+**FAIL.** If the interactive console run does not prompt at all - it deletes, or it refuses as
+non-interactive - `Test-UxInteractive` is misreporting for this host: record the host name from
+`ux doctor` and the exact output, and report it. The inverse - the `-File` child refusing with
+`-i needs an interactive host` - means the limit has narrowed (safer for the user, but the README
+divergence entry is then stale; report that too).
+
+**Cleanup.**
+
+```powershell
+Remove-Item -LiteralPath $HOME\ux-interactive-test -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath .\scratch-i.ps1 -Force -ErrorAction SilentlyContinue
+```
+
+---
+
 ## Record
 
 Fill this in on the machine and keep it with your notes.
@@ -475,6 +555,7 @@ Fill this in on the machine and keep it with your notes.
 | 5 | Execution-policy tier and absence of `Zone.Identifier` | | |
 | 6 | CLM load, zero errors | | |
 | 7 | Last load ms, AV product, path type | | |
+| 8 | `-i` prompts in an interactive console and a console-attached `-File` run (false positive) | | |
 
 Environment, for the record:
 

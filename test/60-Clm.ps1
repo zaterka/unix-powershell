@@ -132,8 +132,14 @@ else {
 }
 
 # The wrappers are the whole point: they must exist, and they must be functions rather
-# than shadowed aliases.
-$wrapperProbe = @('ls', 'cat', 'grep', 'head', 'tail', 'rm', 'mkdir', 'ps')
+# than shadowed aliases. The list is the project's deliberate 19-command set (see the
+# header of lib/30-unix.ps1): 'cat' and 'ps' are intentionally NOT wrapped, so they must
+# not be probed here.
+$wrapperProbe = @(
+    'ls', 'll', 'la', 'cd', 'touch', 'mkdir', 'rm', 'mv',
+    'grep', 'find', 'head', 'tail', 'wc', 'which',
+    'env', 'export', 'unset', 'kill', 'unzip'
+)
 $missing = @()
 $shadowed = @()
 foreach ($name in $wrapperProbe) {

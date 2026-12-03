@@ -31,6 +31,8 @@ powershell -NoProfile -File "$HOME\.unix-powershell\ux.ps1" doctor
 | Startup line about a missing entry point | [9](#9-the-install-directory-was-deleted-but-the-block-remains) |
 | I need this gone immediately | [10](#10-emergency-exits-ux_disable-and-ux-disable) |
 | A yellow `[unix-powershell] load failed: ...` line | [11](#11-reading-the-one-line-load-failure-message) |
+| An option was rejected: `unrecognized option` | [12](#12-an-option-was-rejected) |
+| My `ls`/`rm` stopped working the Unix way | [13](#13-my-lsrm-stopped-working-the-unix-way-activation-gate) |
 
 ---
 
@@ -375,19 +377,25 @@ profile directory to any AV exclusion your organisation allows.
 `cp`, `mv`, `rm`, `ps` or `kill` behaves differently. Also: `type file.txt` stops working, and `curl`
 and `wget` are gone as commands.
 
-**Why.** Providing `ls`, `ll`, `la`, `cd`, `cat`, `touch`, `mkdir`, `rm`, `cp`, `mv`, `grep`, `find`,
-`head`, `tail`, `wc`, `which`, `env`, `export`, `unset`, `ps`, `kill` and `unzip` as functions
-necessarily means those names now resolve to the wrappers. On Windows, aliases resolve **before**
-functions, so a function cannot shadow an alias at all - the loader snapshots and then removes the
-aliases that carry the wrapped names (for example `ls`, `cat`, `cd`, `rm`, `cp`, `mv`, `ps`, `kill`,
-`wc`) so the functions can win.
+**Gate note.** With the [activation gate](#13-my-lsrm-stopped-working-the-unix-way-activation-gate),
+this section describes the **opted-in** experience, not the default one. In a default session,
+`ls`, `cd`, `mkdir`, `rm`, `mv`, `find` and `kill` keep their stock behaviour, and the `curl`,
+`wget` and `type` aliases are preserved - so these symptoms appear only for names you opted in
+(`UX_SHADOW` / `commands.shadow`).
+
+**Why.** An **active** wrapper is a function, and an active wrapper name resolves to its wrapper.
+On Windows, aliases resolve **before** functions, so a function cannot shadow an alias at all - the
+loader snapshots every shadowing alias and function, then removes the ones that carry names in the
+**active** set (for example `ls` once `ls` is opted in, `rm` once `rm` is opted in) so the functions
+can win; a gated name's stock command is left alone.
 
 Two consequences worth knowing:
 
 - The underlying cmdlets are **not** modified. `Get-ChildItem`, `Remove-Item`, `Set-Location` and the
   rest keep every parameter they ever had. It is the *name* you type that changed meaning.
-- `curl`, `wget` and `type` are **not** wrapped, only snapshot-shadowed so a restore is faithful. That
-  means their aliases are removed too. `type` is the usual casualty (use `Get-Content`);
+- `curl`, `wget` and `type` are **not** wrapped, only snapshot-shadowed so a restore is faithful -
+  and only **when opted in**: their alias removal is part of the gate (section 13), so in a default
+  session their aliases stay. When opted in, `type` is the usual casualty (use `Get-Content`);
   for `curl`, call `curl.exe` explicitly - the real executable is present on Windows 10 1803 and
   later, and preferring it is the documented outcome.
 
@@ -545,3 +553,90 @@ powershell -NoProfile
 
 The uncaught error that follows is the real one. It is safe to run: the failure will be the same one
 the block caught, and nothing has been loaded yet that could make it worse.
+
+---
+
+## 12. An option was rejected
+
+**Symptom.** A wrapper refuses an option you expected to work:
+
+```
+rm: unrecognized option '-d' (nothing was changed)
+ls: unrecognized option '-h'
+which: unrecognized option '-a'
+mkdir: -WhatIf is not implemented for this command
+mv: '-Verbose' is not an advanced-function parameter here; this wrapper does not implement it,
+so nothing was run. Use the cmdlet directly (e.g. Remove-Item -Confirm) for that behaviour
+```
+
+The exit code is `2` for `ls`/`ll`/`la`/`grep` and `1` for the rest, mirroring GNU.
+
+**Why.** Every wrapper validates its options against a per-command allowlist **before anything
+happens**: an unsupported option is rejected instead of silently ignored, and nothing is changed.
+That is deliberate - the whole point of the hardening pass - so this is a working safeguard, not a
+broken install.
+
+**Run.** Check which flags the command actually supports (README, *Command reference*, "Supported
+flags" column), then match the message:
+
+- **`unrecognized option '-x'`** - that flag is not part of this wrapper's set. If the message ends
+  in ` (nothing was changed)`, the command is one of the mutating ones (`rm`, `mv`, `mkdir`,
+  `touch`, `unzip`) and you are guaranteed nothing was deleted, moved, created or extracted.
+- **An option you meant for the cmdlet** - `-Confirm`, `-Verbose`, `-Debug`, `-ErrorAction`,
+  `-WarningAction`, `-InformationAction`, `-OutVariable`, `-OutBuffer`, `-PipelineVariable`,
+  `-ErrorVariable` (with or without a `:value`) are rejected with an explicit message, because the
+  wrappers are plain functions and cannot honour common parameters. Run the cmdlet directly for
+  that behaviour - `Remove-Item -Confirm`, `Get-ChildItem -Force` - or use the wrapper's own `-i`
+  where it has one (`rm -i`, `mv -i` ask per operand).
+- **`-WhatIf is not implemented`** - only `rm` and `mv` implement `-WhatIf`/`--dry-run` (they print
+  `would remove` / `would move` and mutate nothing). The other 17 wrappers reject it on purpose.
+- **A file literally named `-WhatIf` or `-Confirm`** - the wrapper reads that token as its own
+  flag. Address the file as `./-WhatIf` , or use `Remove-Item`.
+
+If a documented flag combination still fails, that is a bug: run `ux verify` and report the exact
+command, its message and the exit code.
+
+---
+
+## 13. My `ls`/`rm` stopped working the Unix way (activation gate)
+
+**Symptom.** The profile loads fine - the banner even says `12/19 wrappers active` - but `ls -la`
+fails with a parameter-binding error, `rm -rf` does not do what you expect, `cd -` is not
+recognised, and `kill -9` is rejected. The commands behave like stock PowerShell.
+
+**Why.** The activation gate: the 7 names a stock session may already resolve - `ls`, `cd`,
+`mkdir`, `rm`, `mv`, `find`, `kill` - are **gated**, and the `curl`/`wget`/`type` alias
+un-shadowing is gated with them. By default the stock command keeps winning (native wins), so an
+installed profile cannot change the behaviour of your existing scripts. This is by design, not a
+load failure: your `rm` is the stock `Remove-Item` alias, not the wrapper.
+
+The other 12 names are always on and need no opt-in: `ll`, `la`, `touch`, `grep`, `head`, `tail`,
+`wc`, `which`, `env`, `export`, `unset`, `unzip`. `ll` and `la` work whether or not `ls` is
+active.
+
+**Run.** See the state and the exact opt-in command:
+
+```powershell
+ux activation        # active vs gated names, the current setting, the opt-in line
+ux doctor            # the Activation and ActivationSetting rows
+ux verify            # the GATED lines name what is not active
+```
+
+To opt the gated names in, pick one, then **start a new shell** (activation is decided at load
+time - `ux reload` does not re-evaluate it, and it says so):
+
+```powershell
+# persistent, for every new shell:
+ux config set commands.shadow rm,mv
+
+# or for one family of shells - set it in the shell you start children from:
+$env:UX_SHADOW = 'rm,mv'
+```
+
+`all` selects every gated name plus the `curl`/`wget`/`type` un-shadowing. Unknown names in the
+list are ignored (`UX_DEBUG=1` notes them).
+
+To go back to the default (native wins), set `commands.shadow` to `""` (`ux config set
+commands.shadow ""`), make sure `UX_SHADOW` is not set, and start a new shell. Note that `UX_SHADOW`
+overrides the file for the session, so a shell started with `UX_SHADOW` set will not see a changed
+`commands.shadow` until the variable is cleared.

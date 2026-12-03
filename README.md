@@ -17,6 +17,11 @@ PS ~/code/api (main*) $ rm -rf build
 PS ~/code/api (main*) $ grep -rn TODO src
 ```
 
+This is the full experience. Note that `ls` and `rm` are **opt-in** commands (see
+[Activation](#activation)): a default install keeps your stock `ls`, `rm`, `mv`, `cd`, `mkdir`,
+`find` and `kill` exactly as Windows provides them, so existing scripts cannot change behaviour by
+accident. `grep` is one of the 12 commands that are active by default.
+
 ## What it is, and what it is not
 
 It is a **drop-in profile**: one command adds a delimited block to your `$PROFILE`, copies a few
@@ -88,35 +93,115 @@ with `-SourceDir` from a checkout you reviewed and compare it against the publis
 
 ## What is deliberately not wrapped
 
-Only **19** commands are wrapped, because a wrapper is worth having only where the native command
-rejects the Unix spelling or does something wrong. The audit that decided this:
+**19** commands are wrapped, but only **12 are active by default**: the other 7 (`ls`, `cd`,
+`mkdir`, `rm`, `mv`, `find`, `kill`) are **gated** - the stock command keeps winning until you opt
+in, see [Activation](#activation). A wrapper is worth having only where the native command rejects
+the Unix spelling or does something wrong. The audit that decided this:
 
-| Command | Native PowerShell | Verdict |
-|---|---|---|
-| `ls -la` | `A parameter cannot be found that matches parameter name 'la'` | **wrapped** |
-| `ls -l` | silently binds `-l` to `-LiteralPath`, not a long listing | **wrapped** |
-| `rm -rf` | `A parameter cannot be found that matches parameter name 'rf'` | **wrapped** |
-| `mv -f` | `parameter name 'f' is ambiguous. Possible matches: -Force -Filter` | **wrapped** |
-| `kill -9 1234` | `A positional parameter cannot be found that accepts argument '1234'` | **wrapped** |
-| `mkdir -p dir` | creates `dir` **and a stray directory literally named `-p`** | **wrapped** |
-| `cd -` | missing in 5.1 (PowerShell gained it only in 6.2) | **wrapped** |
-| `cat f1 f2` | `Get-Content` already does this | not wrapped |
-| `cp -r src dst` | `Copy-Item` binds `-r` to `-Recurse` already | not wrapped |
-| `ps name` | `Get-Process` alias already filters by name | not wrapped |
-| `touch`, `grep`, `head`, `tail`, `wc`, `find`, `which`, `env`, `export`, `unset`, `unzip` | the command does not exist at all | **wrapped** |
+| Command | Native PowerShell | Verdict | Active by default |
+|---|---|---|---|
+| `ls -la` | `A parameter cannot be found that matches parameter name 'la'` | **wrapped** | no - opt-in |
+| `ls -l` | silently binds `-l` to `-LiteralPath`, not a long listing | **wrapped** | no - opt-in |
+| `rm -rf` | `A parameter cannot be found that matches parameter name 'rf'` | **wrapped** | no - opt-in |
+| `mv -f` | `parameter name 'f' is ambiguous. Possible matches: -Force -Filter` | **wrapped** | no - opt-in |
+| `kill -9 1234` | `A positional parameter cannot be found that accepts argument '1234'` | **wrapped** | no - opt-in |
+| `mkdir -p dir` | creates `dir` **and a stray directory literally named `-p`** | **wrapped** | no - opt-in |
+| `cd -` | missing in 5.1 (PowerShell gained it only in 6.2) | **wrapped** | no - opt-in |
+| `cat f1 f2` | `Get-Content` already does this | not wrapped | - |
+| `cp -r src dst` | `Copy-Item` binds `-r` to `-Recurse` already | not wrapped | - |
+| `ps name` | `Get-Process` alias already filters by name | not wrapped | - |
+| `touch`, `grep`, `head`, `tail`, `wc`, `which`, `env`, `export`, `unset`, `unzip` | the command does not exist at all | **wrapped** | yes |
+| `find` | Windows ships `find.exe`, a different tool | **wrapped** | no - opt-in |
 
 Two of those deserve a note. Windows ships `find.exe` and `where.exe`, which are *different tools*
-from Unix `find` and `which`; this profile's `find` and `which` shadow those names on purpose. And
-`curl`, `wget` and `type` are **un-shadowed rather than wrapped**: their built-in aliases point at
-`Invoke-WebRequest`/`Get-Content`, so removing them lets a real `curl.exe` be found and lets you
-call the cmdlets by their proper names.
+from Unix `find` and `which`: the `which` wrapper (active by default) answers the name, and the
+`find` wrapper shadows `find.exe` only when it is opted in. And `curl`, `wget` and `type` are
+**un-shadowed rather than wrapped - and that un-shadowing is gated too**: their built-in aliases
+point at `Invoke-WebRequest`/`Get-Content`, and by default the profile leaves them alone. Opt in
+(`UX_SHADOW=all`, or a specific name such as `UX_SHADOW=curl`) and the aliases are removed, which
+lets a real `curl.exe` be found and lets you call the cmdlets by their proper names.
 
 If you want any of the three unwrapped commands back as a wrapper, it is one entry in
 `WrapperNames` and one function - but check the table above first.
 
+## Activation
+
+The profile **defines 19 wrappers but activates 12 by default**. The 7 gated names - `ls`, `cd`,
+`mkdir`, `rm`, `mv`, `find`, `kill` - are exactly the names a stock session may already resolve
+(`Get-ChildItem`, `Remove-Item` and friends, and on 5.1 the stock `mkdir` function as well). For
+those, **native wins by default**: your stock commands keep working, and a script you wrote before
+installing this profile (`rm -Force`, `ls -Path .`, a bare `mkdir`) cannot change behaviour by
+accident. The same rule covers the `curl`, `wget` and `type` aliases, which the profile used to
+remove unconditionally - they are preserved by default and only un-shadowed when opted in.
+
+The other 12 names a stock PowerShell session does not provide are **always on**: `ll`, `la`,
+`touch`, `grep`, `head`, `tail`, `wc`, `which`, `env`, `export`, `unset`, `unzip`. `ll` and `la`
+keep working even while the `ls` wrapper is gated off, because they run the shared listing body
+directly.
+
+### Opting in
+
+Two settings, both a comma-separated string, both read when the shell loads:
+
+| Setting | Scope | Example |
+|---|---|---|
+| `UX_SHADOW` environment variable | the new shells it is set in (and their children) | `$env:UX_SHADOW = 'rm,mv'` |
+| `commands.shadow` in `config.json` | every new shell | `ux config set commands.shadow rm,mv` |
+
+Both accept `all` or a list of the gated names (`ls,cd,mkdir,rm,mv,find,kill`); the alias names
+`curl`, `wget`, `type` are accepted too, and `all` includes them. `UX_SHADOW` overrides the file
+for the session. Case and whitespace do not matter, duplicates are collapsed, and unknown names
+are ignored (noted with `UX_DEBUG=1`).
+
+### The load-time rule
+
+Activation is decided **at load time**. Changing `UX_SHADOW` or `commands.shadow` in a running
+shell does not change *that* shell - start a new one. `ux reload` deliberately does not
+re-evaluate the gate and says so; the load banner reports the result (`12/19 wrappers active`
+with no opt-in).
+
+Any time, in any shell:
+
+- `ux activation` - active vs gated names, the current setting, and the exact opt-in command
+- `ux doctor` - an Activation row plus an on-demand `ActualCollisions` probe (catches a
+  `grep.exe`/`head.exe` on `PATH` from, say, Git for Windows)
+- `ux verify` - checks the **active** set; gated names print on `GATED` lines, not failures
+
+`ux uninstall` is a `ux` verb and is **always available**, gated or not.
+
+### Worked example: I want `rm -rf`
+
+```powershell
+# 1. Opt in. Persistently, for every new shell:
+ux config set commands.shadow rm
+
+# (Or for one family of shells: set $env:UX_SHADOW = 'rm' in the shell you start
+#  children from - the current shell itself does not change.)
+
+# 2. Start a NEW shell - activation is decided at load time, so this is what
+#    applies the change.
+
+# 3. In the new shell, rm is the wrapper:
+rm -rf build       # refuses '.', '..', drive roots, share roots, $HOME, and a
+                   # tree with a reparse point or an unreadable subtree
+rm -i build        # asks "rm: remove '<path>'? [y/N]" per operand
+rm -WhatIf build   # prints "rm: would remove '<path>'", mutates nothing
+```
+
+`UX_SHADOW=all` (or `"all"` in `commands.shadow`) reproduces the pre-gate experience: all 19
+wrappers active and the `curl`/`wget`/`type` aliases removed.
+
 ## Command reference
 
-### Unix commands (19 wrappers)
+### Unix commands (19 defined, 12 active by default)
+
+The `ls`, `cd`, `mkdir`, `rm`, `mv`, `find` and `kill` rows are the gated set - native wins until
+you opt in ([Activation](#activation)). Every flag set below is **strict**: an option a wrapper
+does not implement is rejected with `<cmd>: unrecognized option '-x'` before anything happens
+(`ls`/`ll`/`la`/`grep` exit 2, the rest exit 1, mirroring GNU), and the mutating ones add
+` (nothing was changed)`. PowerShell common parameters (`-Confirm`, `-Verbose`, `-ErrorAction`,
+...) are rejected with a message explaining that a plain function cannot honour them and pointing
+you at the cmdlet, because that is the only way to get that behaviour.
 
 All wrappers are plain (non-advanced) PowerShell functions. That is a hard requirement, not a style
 choice: an advanced function with `[CmdletBinding()]` cannot receive clustered Unix flags - `rm -rf`
@@ -131,9 +216,9 @@ so `-rf`, `-la` and `-9` all work.
 | `cd` | `Set-Location` | `-`, `~`, `..`, bare path | `cd -` returns to the previous directory (including on 5.1, which lacks it); a bad target errors instead of silently staying put |
 | `touch` | `New-Item` / set `LastWriteTime` | `[file...]` | creates files only, never parent directories |
 | `mkdir` | `New-Item -ItemType Directory` | `-p` (parents, no error if it exists) | without `-p`, an existing directory is an error; `-p` is consumed as a flag, so no stray `-p` directory is created |
-| `rm` | `Remove-Item` | `-r`, `-f` | never prompts (`-Confirm:$false`); refuses drive roots, share roots and `$HOME`; on 5.1 refuses a recursive delete across a junction instead of following it |
-| `mv` | `Move-Item` | `-f`, `src... dest` | without `-f` an existing destination is refused; with `-f` it is replaced (5.1 `Move-Item -Force` does not overwrite) |
-| `grep` | `Select-String` | `-i`, `-F`, `-E`, `-v`, `-n`, `-r`, `-l`, `-c`, `-q`, `PATTERN [path...]` | **case-sensitive** and **literal-match** by default, the opposite of `Select-String`; `-i` ignores case, `-E` switches to .NET regex; output is `path:text`, or `path:line: text` with `-n`; sets `$LASTEXITCODE` |
+| `rm` | `Remove-Item` | `-r`, `-f`, `-i`, `-WhatIf` | `-i` confirms per operand and **refuses with exit 1 in a non-interactive host** (GNU prompts); `-WhatIf` prints `would remove` and mutates nothing; refuses `.`, `..`, drive roots, share roots and `$HOME`; on 5.1 (or with `UX_REPARSE_GUARD=1`) refuses a recursive delete that crosses a reparse point or cannot be fully inspected |
+| `mv` | `Move-Item` | `-f`, `-n`, `-i`, `-WhatIf`, `src... dest` | last-given of `-f`/`-n`/`-i` wins (GNU); `-WhatIf` wins over all; an existing destination file is refused without `-f` (or `-i` answered y); `-f` **never recursively deletes**: a non-empty directory destination is refused, an empty one is replaced even without `-f` (GNU parity), and a reparse-point destination is refused |
+| `grep` | `Get-Content` + line match | `-i`, `-F`, `-E`, `-v`, `-n`, `-r`, `-l`, `-c`, `-q`, `PATTERN [path...]` | **case-sensitive** and **literal-match** by default, the opposite of `Select-String`; `-i` ignores case, `-E` switches to .NET regex; output is `path:text`, or `path:line: text` with `-n`; sets `$LASTEXITCODE`; `-r` reports an unreadable subtree and exits 2 instead of skipping it |
 | `find` | `Get-ChildItem` | `[path] -name PAT`, `-type f` or `-type d` | prints full paths; name matching is **case-insensitive on every platform**; sets `$LASTEXITCODE` (0 found, 1 none, 2 error) |
 | `head` | `Get-Content -Head` / pipe | `-n N`, `-N` (default 10) | works on pipeline input as well as files |
 | `tail` | `Get-Content -Tail` / pipe | `-n N`, `-N`, `-f` | `-f` is `-Wait`: it needs an extra Enter to stop |
@@ -142,7 +227,7 @@ so `-rf`, `-la` and `-9` all work.
 | `env` | `Get-ChildItem Env:` | optional `NAME` filter | prints `NAME=VALUE` |
 | `export` | `Set-Item Env:` | `NAME=VALUE` | a bare `NAME` is a no-op |
 | `unset` | `Remove-Item Env:` | `NAME...` | missing names are ignored |
-| `kill` | `Stop-Process` | `-9`, `-15`, `PID...` | the signal number is accepted and ignored - Windows has no SIGTERM/SIGKILL distinction here |
+| `kill` | `Stop-Process` | `-9`, `-15` or a signal name (`-TERM`, `-SIGKILL`, ...), `PID...` | the signal number or name is accepted and ignored - Windows has no SIGTERM/SIGKILL distinction here |
 | `unzip` | `Expand-Archive` | `-d DEST`, `-o` | `-o` overwrites instead of erroring |
 
 ### `ux` verbs
@@ -150,8 +235,9 @@ so `-rf`, `-la` and `-9` all work.
 | Verb | Behaviour |
 |---|---|
 | `ux help`, `ux version` | usage table / version, host and config path |
-| `ux doctor` | environment report: PowerShell version and edition, host, LanguageMode, execution policy per scope, VT and colour capability with a visible test glyph, install dir, config path, git presence/version, theme, profile block present, last load time. `-Json` for machine output |
-| `ux verify` | every wrapper resolves to `CommandType Function`, no shadowing alias left, config parses, manifest matches the files on disk |
+| `ux doctor` | environment report: PowerShell version and edition, host, LanguageMode, execution policy per scope, VT and colour capability with a visible test glyph, install dir, config path, git presence/version, theme, profile block present, last load time, activation state (active vs gated wrappers) and an on-demand `ActualCollisions` probe. `-Json` for machine output |
+| `ux verify` | every **active** wrapper resolves to `CommandType Function` (gated names print on `GATED` lines), no shadowing alias left for the active set, config parses, manifest matches the files on disk |
+| `ux activation` | which wrappers are active, which are gated, the current setting, and the exact opt-in command (`UX_SHADOW` / `commands.shadow`) |
 | `ux theme [list\|show\|set <name>]` | list, show, or persist a theme and re-render |
 | `ux config [path\|edit\|get <key>\|set <key> <value>]` | dotted access with typed coercion; `edit` opens `$env:EDITOR`, else `notepad.exe` |
 | `ux reload` | re-read the profile in the current session |
@@ -211,9 +297,14 @@ ux config set git.cacheMs 500
               "time": false, "symbol": "$", "exitCode": true },
   "git":    { "useGitBinary": true, "untrackedFiles": false, "cacheMs": 2000,
               "slowThresholdMs": 250, "maxDepth": 40 },
-  "ui":     { "color": "auto", "banner": true }
+  "ui":     { "color": "auto", "banner": true },
+  "commands": { "shadow": "" }
 }
 ```
+
+`commands.shadow` is a comma-separated **string** - `""` (the default: native wins for the gated
+names), `"all"`, or a list like `"rm,mv"` - and is the persistent half of the
+[activation](#activation) opt-in.
 
 Change it with `ux config` (typed, validated, persisted) or edit it directly:
 
@@ -235,14 +326,16 @@ Environment variables override the file for a single session:
 | `UX_INSTALL_DIR=` | install root, for a non-default location |
 | `UX_PROXY=` | proxy URI for the installer and `ux update` |
 | `UX_UPDATE_URL=` | override the manifest URL used by `ux update -Check` |
+| `UX_SHADOW=` | opt in to the gated wrappers for the shells it is set in: `all` or a comma-separated list like `rm,mv`; overrides `commands.shadow`. Read at load time - see [Activation](#activation) |
+| `UX_REPARSE_GUARD=1` | run the strict reparse-point tree scan even where it is off by default (PowerShell 7). On Windows PowerShell 5.1 the scan is always on |
 | `UX_DEBUG=1` | extra diagnostics on the load and update paths |
 
 ## Known divergences
 
 1. **Shell globs are not expanded.** PowerShell has no shell to expand `*` before the command runs,
    and every wrapper uses `-LiteralPath` so that filenames containing `[` `]` `*` `?` work. So
-   `ls *.txt` looks for a file literally named `*.txt`. Use `ls -Filter *.txt`, or
-   `Get-ChildItem *.txt` (which does expand), or `grep -r`, which is usually what you wanted.
+   `ls *.txt` looks for a file literally named `*.txt`. Use `Get-ChildItem *.txt` (which does
+   expand), or `grep -r`, which is usually what you wanted.
 
 2. **A standalone `--` cannot reach a wrapper.** PowerShell consumes `--` as its own
    end-of-parameters marker, and its lexer splits an unquoted `-weird.txt` into `-weird` + `.txt`.
@@ -262,9 +355,35 @@ Environment variables override the file for a single session:
 
 7. **`tail -f`** is `Get-Content -Wait`: it needs an extra Enter to stop and is unreliable over SMB.
 
-8. **`mv -f` is emulate-and-overwrite**, not atomic: it removes the destination first.
+8. **`mv -f` never recursively deletes a destination.** A directory over a non-empty directory is
+   refused (`cannot move ... Directory not empty`) and nothing is deleted; a directory over an
+   **empty** directory replaces it even without `-f` (GNU parity); a file over a file is
+   emulate-and-overwrite - the destination is re-asserted, removed, then `Move-Item` runs - not
+   atomic, and a locked source can never delete the destination.
 
 9. **Regex is .NET, not BRE/ERE.** `-E` gives you .NET regular expressions.
+
+10. **`mv` refuses a reparse-point destination.** Where GNU `mv -f` replaces a symlink/junction
+    (keeping the target's content), this `mv` refuses with `refusing to overwrite '<dst>': it is a
+    reparse point`, so a link can never be clobbered by a delete-and-move. A deliberate
+    divergence, in the safe direction.
+
+11. **`rm -i` / `mv -i` refuse instead of prompting in a non-interactive host.** They exit 1
+    without changing anything (`-i needs an interactive host`), so a pipeline cannot hang; GNU
+    `rm -i` with its stdin closed prompts and exits 0.
+
+12. **The interactivity check has a Windows false positive.** It asks the host, and a
+    console-attached `powershell -File` / `-Command` run answers "interactive" on Windows, so `-i`
+    can still prompt (and block) there. The refusal applies where the host reports
+    non-interactive: CI, services, scheduled tasks, redirected I/O.
+
+13. **`mv -n` refuses instead of skipping silently.** GNU `mv -n` leaves an existing destination
+    alone and exits 0; this `mv` reports `destination exists (no-clobber)` and exits 1, so a script
+    cannot mistake a skipped move for a completed one.
+
+14. **A file literally named `-WhatIf` (or `-Confirm`) is not addressable by bare name.** The
+    wrapper reads those tokens as its own flags. Address the file as `./-WhatIf`, or use
+    `Remove-Item`.
 
 ## Execution policy
 
@@ -352,6 +471,7 @@ keys, no machine-wide files, no scheduled tasks.
 | No colour, or literal escape codes | `ux doctor` shows VT capability; force plain with `UX_NO_COLOR=1` |
 | No `(branch)` in the prompt | `ux doctor` distinguishes "git not installed" from "git refused this repo" |
 | A wrapper shadows something you need | call the cmdlet by module-qualified name (`Microsoft.PowerShell.Management\Get-ChildItem`) or run `ux restore-aliases` |
+| A command behaves like stock PowerShell (no Unix flags) | `ux activation` - it is gated, not active; opt in with `UX_SHADOW` / `commands.shadow` (`docs/TROUBLESHOOTING.md`, section 13) |
 | Need it gone right now | `UX_DISABLE=1` for this session, or `ux disable` |
 | Anything else | `docs/TROUBLESHOOTING.md`, then `ux verify` |
 
@@ -371,7 +491,9 @@ If you are reading the source, these constraints explain most of the odd-looking
 
 The full design record, including every rejected alternative and the verification matrix, is in
 `PLAN.md`. Tests live in `test/` and run with `./test/docker-verify.sh` (PowerShell in Docker, no
-Windows needed); the Windows-specific checks are listed in `test/WINDOWS-CHECKLIST.md`.
+Windows needed) or on the blocking GitHub Actions matrix (Windows PowerShell 5.1, Windows pwsh 7
+and Linux pwsh 7); the few checks that still need a real Windows machine are listed in
+`test/WINDOWS-CHECKLIST.md`.
 
 ## License
 

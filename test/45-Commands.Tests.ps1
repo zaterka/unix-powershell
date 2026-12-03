@@ -48,10 +48,14 @@ BeforeAll {
     # ---- environment ---------------------------------------------------------------
     $script:SavedInstallDir = $env:UX_INSTALL_DIR
     $script:SavedQuiet = $env:UX_QUIET
+    $script:SavedUxShadow = $env:UX_SHADOW
     $env:UX_INSTALL_DIR = $script:InstallDir
     # Deterministic: no load banner in the captured output. The CI container has no TERM,
     # but a developer console does, and the banner would land in every assertion.
     $env:UX_QUIET = '1'
+    # Deterministic activation: clear the gate opt-in so the fixture loads with the
+    # default (native-wins) setting unless a test opts in explicitly and restores it.
+    $env:UX_SHADOW = $null
 
     $script:HomeInstallExisted = $false
     if ($HOME) { $script:HomeInstallExisted = Test-Path -LiteralPath (Join-Path $HOME '.unix-powershell') }
@@ -104,7 +108,11 @@ BeforeAll {
     foreach ($file in $sourceFiles) {
         if (-not (Test-Path -LiteralPath $file)) { continue }
         foreach ($line in @(Get-Content -LiteralPath $file)) {
-            if ($line -match '^\s*function\s+(global:)?([A-Za-z0-9_-]+)') { $script:ProfileFunctionNames += $Matches[2] }
+            # Top-level definitions only (column 0). Helpers nested inside another
+            # function body are compiled into that function's scope and are never
+            # promoted by `ux reload`, so counting them would make the completeness
+            # check unsatisfiable.
+            if ($line -match '^function\s+(global:)?([A-Za-z0-9_-]+)') { $script:ProfileFunctionNames += $Matches[2] }
         }
     }
     $script:ProfileFunctionCount = @($script:ProfileFunctionNames | Sort-Object -Unique).Count
@@ -163,11 +171,32 @@ BeforeAll {
         $code = $global:LASTEXITCODE
         return @{ Lines = $lines; ExitCode = $code; TableSize = $tableSize }
     }
+
+    # Creates a directory link (a reparse point) at -LinkPath pointing at -TargetPath.
+    # Junction on Windows (unprivileged, available on 5.1), symbolic link elsewhere.
+    # Returns $true on success, $false when the host cannot create one (the caller then
+    # calls Set-ItResult -Skipped rather than passing silently). The target must exist
+    # before the link (a 5.1 junction requires it).
+    function script:New-DirectoryLink {
+        param([string]$LinkPath, [string]$TargetPath)
+        if (-not (Test-Path -LiteralPath $TargetPath)) { return $false }
+        try {
+            if ($env:OS -eq 'Windows_NT') {
+                $null = New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -Force -ErrorAction Stop
+            } else {
+                $null = New-Item -ItemType SymbolicLink -Path $LinkPath -Target $TargetPath -Force -ErrorAction Stop
+            }
+            return (Test-Path -LiteralPath $LinkPath)
+        } catch {
+            return $false
+        }
+    }
 }
 
 AfterAll {
     $env:UX_INSTALL_DIR = $script:SavedInstallDir
     $env:UX_QUIET = $script:SavedQuiet
+    $env:UX_SHADOW = $script:SavedUxShadow
     $null = Remove-Item -LiteralPath 'Alias:\cd' -Force -ErrorAction SilentlyContinue
     $null = Remove-Item -LiteralPath 'Alias:\type' -Force -ErrorAction SilentlyContinue
 
@@ -192,6 +221,8 @@ Describe 'ux management command (isolated install under TestDrive)' {
     BeforeEach {
         $env:UX_INSTALL_DIR = $script:InstallDir
         $env:UX_QUIET = '1'
+        # Default (native-wins) activation unless a test opts in explicitly and restores it.
+        $env:UX_SHADOW = $null
         if ($null -ne $script:UxState) {
             $script:UxState['Version'] = $script:UxVersion
             $global:Ux = $script:UxState
@@ -203,6 +234,7 @@ Describe 'ux management command (isolated install under TestDrive)' {
         # Everything this suite changed lives under $TestDrive; put the rest back.
         $env:UX_INSTALL_DIR = $script:InstallDir
         $env:UX_QUIET = '1'
+        $env:UX_SHADOW = $null
         foreach ($path in @($script:MarkerPath, $script:ConfigPath)) {
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
         }
@@ -298,7 +330,8 @@ Describe 'ux management command (isolated install under TestDrive)' {
             try { $report = ([string]($result.Output -join "`n")) | ConvertFrom-Json } catch { $report = $null }
             $report | Should -Not -BeNullOrEmpty
 
-            foreach ($key in @('PowerShellVersion', 'LanguageMode', 'InstallDir', 'ConfigPath', 'Theme', 'Vt', 'Color', 'GitPresent', 'LastLoadMs')) {
+            foreach ($key in @('PowerShellVersion', 'LanguageMode', 'InstallDir', 'ConfigPath', 'Theme', 'Vt', 'Color', 'GitPresent', 'LastLoadMs',
+                    'Activation', 'ActivationSetting', 'ActualCollisions')) {
                 $property = $report.PSObject.Properties[$key]
                 $property | Should -Not -BeNullOrEmpty -Because ('ux doctor -Json must report ' + $key)
             }
@@ -315,6 +348,15 @@ Describe 'ux management command (isolated install under TestDrive)' {
             $result.Text.Contains('verify: FAILED') | Should -BeTrue
             $result.Text.Contains('manifest.json present') | Should -BeTrue
             $result.Text.Contains('SKIP  manifest.json') | Should -BeFalse
+            # The failure must be the manifest check, not the activation checks: under the
+            # default configuration every ACTIVE wrapper resolves and no shadowing alias
+            # remains for the active set. (Asserted via the FAIL-prefixed lines, because the
+            # PASS text for check 4 - "no shadowing alias remains" - is also a substring of
+            # its FAIL text, so a bare Contains would pass for the wrong reason.)
+            $result.Text.Contains('FAIL  wrappers resolve') | Should -BeFalse -Because 'check 3 must pass under the default configuration'
+            $result.Text.Contains('FAIL  active wrappers resolve') | Should -BeFalse -Because 'check 3 must pass under the default configuration'
+            $result.Text.Contains('FAIL  no shadowing alias remains') | Should -BeFalse -Because 'no shadowing alias may remain for the active set'
+            $result.Text.Contains('active wrappers resolve to CommandType Function') | Should -BeTrue -Because 'check 3 reports the active wrapper set'
         }
 
         It 'keeps SKIP only for a directory that is not an install, and still exits 1' {
@@ -332,6 +374,14 @@ Describe 'ux management command (isolated install under TestDrive)' {
             $result = script:Invoke-TestUx -Tokens @('verify')
             $checks = @($result.Lines | Where-Object { $_ -match '^\s+(PASS|FAIL|SKIP)\s' })
             $checks.Count | Should -Be 6
+            # Gated-but-inactive wrappers are reported on a DISTINCT GATED prefix (never
+            # PASS/FAIL/SKIP), so however many there are, none may be counted as a check.
+            $gated = @($result.Lines | Where-Object { $_ -match '^\s+GATED\s' })
+            $gatedLooksLikeCheck = @($gated | Where-Object { $_ -match '^\s+(PASS|FAIL|SKIP)\s' })
+            $gatedLooksLikeCheck.Count | Should -Be 0 -Because 'a GATED line must never be counted as a check line'
+            # ...but the GATED lines must actually exist in a default session, otherwise a
+            # verify that silently stopped reporting the gate would still pass this test.
+            $gated.Count | Should -BeGreaterThan 0 -Because 'the default session gates 7 wrappers and verify must say so'
         }
     }
 
@@ -521,7 +571,17 @@ Describe 'ux management command (isolated install under TestDrive)' {
         }
 
         It 'promotes only the profile own commands into the global scope' {
-            $probe = script:Invoke-ReloadProbe
+            # Opt every wrapper in for this probe: the completeness check is about the
+            # promotion filter forgetting nothing, not about the activation gate. With the
+            # default (native-wins) gate, seven wrapper functions are deliberately absent.
+            $savedShadow = $env:UX_SHADOW
+            $env:UX_SHADOW = 'all'
+            try {
+                $probe = script:Invoke-ReloadProbe
+            }
+            finally {
+                $env:UX_SHADOW = $savedShadow
+            }
             $probe['ExitCode'] | Should -Be 0
             $text = (@($probe['Lines']) -join "`n")
             $text.Contains('reload: ok') | Should -BeTrue
@@ -660,5 +720,71 @@ Describe 'ux management command (isolated install under TestDrive)' {
                 $content | Should -Be $script:RealProfileFiles[$path] -Because 'no test may edit a real profile file'
             }
         }
+    }
+}
+
+Describe 'Activation gate: ux surface and uninstall safety' {
+
+    It 'ux activation reports the active count, the gated names and the opt-in command' {
+        $result = script:Invoke-TestUx -Tokens @('activation')
+        $result.ExitCode | Should -Be 0
+        $result.Text | Should -Match 'wrappers' -Because 'ux activation must report the active count'
+        $result.Text | Should -Match 'UX_SHADOW'
+        foreach ($gated in @('ls', 'cd', 'mkdir', 'rm', 'mv', 'find', 'kill')) {
+            $result.Text.Contains($gated) | Should -BeTrue -Because ('ux activation must name the gated wrapper ' + $gated)
+        }
+    }
+
+    It 'ux doctor reports the activation rows without throwing' {
+        # Regression: both rows were built with int + string concatenation, which is a
+        # PowerShell type conversion error, so the row vanished and the user saw an error.
+        $result = script:Invoke-TestUx -Tokens @('doctor', '-Json')
+        $result.ExitCode | Should -Be 0
+        $report = $null
+        try { $report = ([string]($result.Output -join "`n")) | ConvertFrom-Json } catch { $report = $null }
+        $report | Should -Not -BeNullOrEmpty
+
+        $activation = [string]$report.Activation
+        $activation | Should -Match 'wrappers active'
+        [string]$report.ActualCollisions | Should -Not -BeNullOrEmpty -Because 'the collision probe row must survive its own formatting'
+    }
+
+    It 'ux config get commands.shadow prints the empty default and exits 0' {
+        $result = script:Invoke-TestUx -Tokens @('config', 'get', 'commands.shadow')
+        $result.ExitCode | Should -Be 0 -Because 'a documented schema key must not report "no such key"'
+        $result.Text.Contains('no such key') | Should -BeFalse
+    }
+
+    It 'ux uninstall refuses an install directory that contains a reparse point' {
+        $work = Join-Path $TestDrive ('uninst-link-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $null = New-Item -ItemType Directory -Force -Path $work
+        $fakeHome = Join-Path $work 'home'
+        $null = New-Item -ItemType Directory -Force -Path $fakeHome
+        $installDir = Join-Path $fakeHome '.unix-powershell'
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $installDir 'profile')
+        Set-Content -LiteralPath (Join-Path $installDir 'profile/profile.ps1') -Value '# entry point'
+        $target = Join-Path $work 'outside-target'
+        $null = New-Item -ItemType Directory -Force -Path $target
+        Set-Content -LiteralPath (Join-Path $target 'keep.txt') -Value 'keep'
+
+        $linkPath = Join-Path $installDir 'link'
+        if (-not (script:New-DirectoryLink -LinkPath $linkPath -TargetPath $target)) {
+            Set-ItResult -Skipped -Because 'this host cannot create a directory link without privileges'
+            return
+        }
+
+        $savedInstall = $env:UX_INSTALL_DIR
+        $env:UX_INSTALL_DIR = $installDir
+        try {
+            $result = script:Invoke-TestUx -Tokens @('uninstall', '-Force')
+        }
+        finally {
+            $env:UX_INSTALL_DIR = $savedInstall
+        }
+
+        $result.ExitCode | Should -Be 1
+        $result.Text | Should -Match 'refusing'
+        Test-Path -LiteralPath $installDir | Should -BeTrue -Because 'a refused uninstall must delete nothing'
+        Test-Path -LiteralPath (Join-Path $target 'keep.txt') | Should -BeTrue -Because 'the link target must never be touched'
     }
 }

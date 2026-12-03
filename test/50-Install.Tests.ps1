@@ -284,3 +284,77 @@ Describe 'Uninstaller: standalone script' -Skip:(-not $uxTestHasManifest) {
         $second.ExitCode | Should -Be 0 -Because 'a second uninstall must not error'
     }
 }
+
+Describe 'Activation gate after a real install' -Skip:(-not $uxTestHasManifest) {
+
+    BeforeAll {
+        # Runs the host WITHOUT -NoProfile so the installed profile block loads, which is
+        # the only way to test what a user's new shell actually resolves. Returns the
+        # command output as text.
+        function script:Invoke-HostCommand {
+            param([string]$HomePath, [string]$CommandText)
+
+            $exe = script:Get-HostExecutable
+            $savedHome = $env:HOME
+            $savedUserProfile = $env:USERPROFILE
+            $code = -1
+            $output = ''
+            try {
+                if ($HomePath) {
+                    $env:HOME = $HomePath
+                    $env:USERPROFILE = $HomePath
+                }
+                $output = (& $exe -Command $CommandText 2>&1 | Out-String)
+                $code = $LASTEXITCODE
+            }
+            finally {
+                $env:HOME = $savedHome
+                $env:USERPROFILE = $savedUserProfile
+            }
+            return [pscustomobject]@{ ExitCode = $code; Output = $output }
+        }
+    }
+
+    BeforeEach {
+        $script:Work = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $null = New-Item -ItemType Directory -Force -Path $script:Work
+        $script:FakeHome = script:New-FakeHome -Base $script:Work
+        $script:InstallDir = Join-Path $script:FakeHome '.unix-powershell'
+
+        $savedQuiet = $env:UX_QUIET
+        $env:UX_QUIET = '1'
+        try {
+            $install = script:Invoke-External -HomePath $script:FakeHome -Arguments @(
+                $script:Installer, '-SourceDir', $script:Root, '-InstallDir', $script:InstallDir, '-Force'
+            )
+            $install.ExitCode | Should -Be 0 -Because $install.Output
+        }
+        finally {
+            $env:UX_QUIET = $savedQuiet
+        }
+    }
+
+    It 'leaves rm as the stock command in a fresh session' {
+        $savedShadow = $env:UX_SHADOW
+        $env:UX_SHADOW = $null
+        try {
+            $result = script:Invoke-HostCommand -HomePath $script:FakeHome -CommandText '(Get-Command rm -ErrorAction SilentlyContinue).CommandType'
+            $result.Output | Should -Not -Match 'Function' -Because 'an installed profile with no opt-in must not replace rm'
+        }
+        finally {
+            $env:UX_SHADOW = $savedShadow
+        }
+    }
+
+    It 'activates rm in a fresh session when UX_SHADOW asks for it' {
+        $savedShadow = $env:UX_SHADOW
+        $env:UX_SHADOW = 'rm'
+        try {
+            $result = script:Invoke-HostCommand -HomePath $script:FakeHome -CommandText '(Get-Command rm -ErrorAction SilentlyContinue).CommandType'
+            $result.Output | Should -Match 'Function' -Because 'the opt-in must take effect on the next shell'
+        }
+        finally {
+            $env:UX_SHADOW = $savedShadow
+        }
+    }
+}

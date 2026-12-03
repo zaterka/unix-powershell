@@ -8,7 +8,7 @@
 # wrappers in lib/30-unix.ps1. An advanced function would reject -Json at binding time.
 #
 # Verbs (PLAN.md 5.5):
-#   help, version, doctor [-Json], verify, theme [list|show|set <name>],
+#   help, version, doctor [-Json], verify, activation, theme [list|show|set <name>],
 #   config [path|edit|get <key>|set <key> <value>], reload, update [-Check],
 #   disable, enable, restore-aliases, uninstall [-Force]
 #
@@ -64,7 +64,8 @@ $script:UxVerbs = @(
     @{ Verb = 'help';            Summary = 'show this usage table' }
     @{ Verb = 'version';         Summary = 'profile version, PowerShell version, edition, host, install dir, config path' }
     @{ Verb = 'doctor';          Summary = 'environment report; -Json emits a single JSON object' }
-    @{ Verb = 'verify';          Summary = 'wrappers, config and manifest hashes; exit 1 when a check fails' }
+    @{ Verb = 'verify';          Summary = 'wrappers, config and manifest hashes; checks the active wrapper set; exit 1 when a check fails' }
+    @{ Verb = 'activation';      Summary = 'show which wrappers are active and how to opt the gated ones in (UX_SHADOW / commands.shadow)' }
     @{ Verb = 'theme';           Summary = 'theme list | theme show | theme set <name>' }
     @{ Verb = 'config';          Summary = 'config path | config get <key> | config set <key> <value> | config edit' }
     @{ Verb = 'reload';          Summary = 're-load profile\profile.ps1 in this session' }
@@ -186,6 +187,147 @@ function ux {
             if (& $hasCommand 'Get-UxConfigDefaultValue') { return (Get-UxConfigDefaultValue -Path $Path) }
         } catch { }
         return $null
+    }
+
+    # ===========================================================================
+    # Activation gate reporting (PLAN-HARDENING section 20, J4).
+    #
+    # The gate is owned by lib/00-core.ps1 (GatedWrappers / ActiveWrappers /
+    # Get-UxActiveWrapperNames) and is computed at load time. This file must stay
+    # correct when that code is absent - a bare recovery-mode install, or the
+    # window between implementation waves - so every read below is a fallback
+    # chain:
+    #     ActiveWrappers (when the key is set and non-empty)
+    #     -> Get-UxActiveWrapperNames (when available and non-empty)
+    #     -> WrapperNames (pre-gate: nothing is gated, everything is on).
+    # `$gatePresent` is the single discriminator: true only when the gate has
+    # actually run (the ActiveWrappers key exists), which is what separates
+    # "gate on, default setting" from "no gate at all". None of these throw.
+    # ===========================================================================
+
+    # True when the activation gate has run in this session (the ActiveWrappers
+    # key exists on $global:Ux).
+    $gatePresent = {
+        try {
+            $state = & $stateGet
+            if ($null -ne $state -and $state.ContainsKey('ActiveWrappers')) { return $true }
+        } catch { }
+        return $false
+    }
+
+    # The effective active wrapper names (the fallback chain above).
+    $activeWrapperNames = {
+        try {
+            $state = & $stateGet
+            if ($null -ne $state -and $state.ContainsKey('ActiveWrappers')) {
+                $value = $state['ActiveWrappers']
+                if ($null -ne $value) {
+                    $list = @()
+                    foreach ($name in @($value)) {
+                        if ($null -ne $name -and [string]$name -ne '') { $list += [string]$name }
+                    }
+                    if ($list.Count -gt 0) { return $list }
+                }
+            }
+        } catch { }
+        try {
+            if (& $hasCommand 'Get-UxActiveWrapperNames') {
+                $list = @()
+                foreach ($name in @(Get-UxActiveWrapperNames)) {
+                    if ($null -ne $name -and [string]$name -ne '') { $list += [string]$name }
+                }
+                if ($list.Count -gt 0) { return $list }
+            }
+        } catch { }
+        $list = @()
+        try {
+            foreach ($name in @(& $stateValue 'WrapperNames' @())) {
+                if ($null -ne $name -and [string]$name -ne '') { $list += [string]$name }
+            }
+        } catch { }
+        return $list
+    }
+
+    # The gated-but-inactive wrapper names. When the GatedWrappers key exists the
+    # answer is "gated minus active" (so an opted-in name is not reported gated);
+    # otherwise (pre-gate) it is every declared wrapper that is not active.
+    $gatedWrapperNames = {
+        param($Active)
+        $activeSet = @{}
+        foreach ($a in @($Active)) { $activeSet[[string]$a] = $true }
+        try {
+            $state = & $stateGet
+            if ($null -ne $state -and $state.ContainsKey('GatedWrappers')) {
+                $value = $state['GatedWrappers']
+                if ($null -ne $value) {
+                    $inactive = @()
+                    foreach ($name in @($value)) {
+                        if ($null -ne $name -and [string]$name -ne '' -and -not $activeSet.ContainsKey([string]$name)) {
+                            $inactive += [string]$name
+                        }
+                    }
+                    return $inactive
+                }
+            }
+        } catch { }
+        $inactive = @()
+        try {
+            foreach ($name in @(& $stateValue 'WrapperNames' @())) {
+                if ($null -ne $name -and [string]$name -ne '' -and -not $activeSet.ContainsKey([string]$name)) {
+                    $inactive += [string]$name
+                }
+            }
+        } catch { }
+        return $inactive
+    }
+
+    # The raw shadow setting: env UX_SHADOW overrides config commands.shadow; empty
+    # when neither is set.
+    $shadowSetting = {
+        $value = ''
+        try {
+            if ($null -ne $env:UX_SHADOW -and [string]$env:UX_SHADOW -ne '') { $value = [string]$env:UX_SHADOW }
+        } catch { }
+        if ($value -eq '') {
+            try {
+                $configured = & $configGet 'commands.shadow' $null
+                if ($null -ne $configured -and [string]$configured -ne '') { $value = [string]$configured }
+            } catch { }
+        }
+        return $value
+    }
+
+    # Does the shadow setting select a given name? `all` selects everything;
+    # otherwise a comma list (case-insensitive, whitespace-tolerant, duplicates
+    # harmless).
+    $shadowSettingHas = {
+        param([string]$Name)
+        $value = [string](& $shadowSetting)
+        if ($value -eq '') { return $false }
+        $normalized = $value.Trim().ToLower()
+        if ($normalized -eq 'all') { return $true }
+        foreach ($part in @($normalized -split ',')) {
+            $token = ([string]$part).Trim()
+            if ($token -ne '' -and $token -eq [string]$Name.ToLower()) { return $true }
+        }
+        return $false
+    }
+
+    # The ShadowExtra names removed (hence checked) right now: pre-gate, all of
+    # them (the old unconditional removal); gate-present, only the opted-in ones.
+    $shadowExtraActiveNames = {
+        $result = @()
+        $extra = @()
+        try {
+            foreach ($name in @(& $stateValue 'ShadowExtra' @())) {
+                if ($null -ne $name -and [string]$name -ne '') { $extra += [string]$name }
+            }
+        } catch { }
+        foreach ($name in $extra) {
+            if (-not (& $gatePresent)) { $result += $name; continue }
+            if (& $shadowSettingHas $name) { $result += $name }
+        }
+        return $result
     }
 
     $getInstallDir = {
@@ -478,6 +620,41 @@ function ux {
                 Reason = ('it does not look like a unix-powershell install (no profile/profile.ps1 and the folder is not named .unix-powershell); delete it by hand if it is really yours')
             }
         }
+
+        # Reparse / tree guard (PLAN-HARDENING section 10, F03). This verb deletes
+        # $installDir with -Recurse, and a reparse point inside the tree (a directory
+        # symlink or a junction) is the one thing the preflight must never delete through.
+        # The helper is reached through this file's $hasCommand guard: when
+        # lib/00-core.ps1 is not loaded (ux.ps1 recovery mode, a partial install) it is
+        # absent and the check is skipped, so a bare install - where only this file loaded
+        # - can still be uninstalled (the existing behaviour). A directory that does not
+        # exist has no tree to walk, so it is skipped too (a second `ux uninstall`, or a
+        # stale UX_INSTALL_DIR, still uninstalls as a no-op); only a directory that exists
+        # but cannot be inspected fails closed.
+        if (& $hasCommand 'Test-UxTreeSafeToRemove') {
+            $dirExists = $false
+            try { $dirExists = (Test-Path -LiteralPath $target) } catch { $dirExists = $false }
+            if ($dirExists) {
+                $installItem = $null
+                try { $installItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop } catch { $installItem = $null }
+                if ($null -eq $installItem) {
+                    return @{ Ok = $false; Reason = 'the install directory contains a reparse point or cannot be inspected (cannot inspect the directory)' }
+                }
+                $treeSafe = $null
+                try { $treeSafe = Test-UxTreeSafeToRemove -Item $installItem } catch { $treeSafe = $null }
+                if ($null -eq $treeSafe) {
+                    return @{ Ok = $false; Reason = 'the install directory contains a reparse point or cannot be inspected (the tree check failed)' }
+                }
+                $safeNow = $false
+                try { $safeNow = [bool]$treeSafe['Safe'] } catch { $safeNow = $false }
+                if (-not $safeNow) {
+                    $treeReason = ''
+                    try { $treeReason = [string]$treeSafe['Reason'] } catch { $treeReason = '' }
+                    if ($treeReason -eq '') { $treeReason = 'no detail' }
+                    return @{ Ok = $false; Reason = ('the install directory contains a reparse point or cannot be inspected (' + $treeReason + ')') }
+                }
+            }
+        }
         return @{ Ok = $true; Reason = '' }
     }
 
@@ -612,6 +789,20 @@ function ux {
         $versionValue = & $stateValue 'Version' ''
         if ($null -ne $versionValue -and [string]$versionValue -ne '') { $profileVersion = [string]$versionValue }
     } catch { }
+
+    # Activation trio, computed once so every verb reports the same numbers. For
+    # `ux reload` these are the PRE-reload effective set (the verb dot-sources the
+    # entry point, which reassigns $global:Ux, and compares against it).
+    $gateActive = $false
+    try { $gateActive = [bool](& $gatePresent) } catch { $gateActive = $false }
+    $activeWrapperList = @()
+    try { $activeWrapperList = @(& $activeWrapperNames) } catch { $activeWrapperList = @() }
+    $gatedWrapperList = @()
+    try { $gatedWrapperList = @(& $gatedWrapperNames -Active $activeWrapperList) } catch { $gatedWrapperList = @() }
+    $shadowExtraActiveList = @()
+    try { $shadowExtraActiveList = @(& $shadowExtraActiveNames) } catch { $shadowExtraActiveList = @() }
+    $shadowSettingValue = ''
+    try { $shadowSettingValue = [string](& $shadowSetting) } catch { $shadowSettingValue = '' }
 
     # =======================================================================
     # argv: shared tokenizer, dash tokens arrive verbatim in $args.
@@ -1084,6 +1275,79 @@ function ux {
         } catch { }
         $rows['LastLoadMs'] = $lastLoadText
 
+        # --- Activation (gate state, PLAN-HARDENING section 20) ------------
+        # `ux doctor` is an explicit user action, so the on-demand collision
+        # probe (one Get-Command per active wrapper, the same exception this
+        # report already makes for `git --version`) is acceptable here.
+        $totalWrapperCount = 0
+        try {
+            foreach ($name in @(& $stateValue 'WrapperNames' @())) {
+                if ($null -ne $name -and [string]$name -ne '') { $totalWrapperCount = $totalWrapperCount + 1 }
+            }
+        } catch { }
+        $gatedText = ($gatedWrapperList -join ', ')
+        if ($gatedText -eq '') { $gatedText = '(none)' }
+        $rows['Activation'] = ('{0} of {1} wrappers active; gated: {2}' -f @($activeWrapperList).Count, $totalWrapperCount, $gatedText)
+
+        $configuredSetting = ''
+        try { $configuredSetting = [string](& $configGet 'commands.shadow' '') } catch { $configuredSetting = '' }
+        if ($configuredSetting -eq '') { $configuredSetting = "''" }
+        $settingText = 'commands.shadow = ' + $configuredSetting
+        try {
+            if ($null -ne $env:UX_SHADOW -and [string]$env:UX_SHADOW -ne '') {
+                $settingText = $settingText + ' ; UX_SHADOW=' + [string]$env:UX_SHADOW + ' (this session overrides the file)'
+            }
+        } catch { }
+        $rows['ActivationSetting'] = $settingText
+
+        $installDirNorm = ''
+        if ($installDir -ne '') {
+            $installDirNorm = $installDir.ToLower().Replace([char]92, [char]47)
+            while ($installDirNorm.Length -gt 1 -and $installDirNorm.EndsWith([string][char]47)) {
+                $installDirNorm = $installDirNorm.Substring(0, $installDirNorm.Length - 1)
+            }
+        }
+        $collisions = @()
+        foreach ($name in @($activeWrapperList)) {
+            $resolved = @()
+            try { $resolved = @(Get-Command -Name $name -ErrorAction SilentlyContinue) } catch { $resolved = @() }
+            if ($resolved.Count -eq 0) {
+                $collisions += ($name + ' (missing)')
+                continue
+            }
+            $resolvedType = ''
+            try { $resolvedType = [string](& $propValue $resolved[0] 'CommandType') } catch { $resolvedType = '' }
+            if ($resolvedType -ne 'Function') {
+                $src = ''
+                try { $src = [string](& $propValue $resolved[0] 'Source') } catch { $src = '' }
+                if ($src -eq '') { try { $src = [string](& $propValue $resolved[0] 'Definition') } catch { $src = '' } }
+                $collisions += ($name + ' (' + $resolvedType + $(if ($src -ne '') { ': ' + $src } else { '' }) + ')')
+                continue
+            }
+            # It is a function: does it come from this install? (Same ownership
+            # test the profile uses at load; a foreign same-name function is a
+            # collision worth surfacing.)
+            $scriptBlock = $null
+            try { $scriptBlock = $resolved[0].ScriptBlock } catch { $scriptBlock = $null }
+            $file = ''
+            if ($null -ne $scriptBlock) {
+                try { $file = [string]$scriptBlock.File } catch { $file = '' }
+            }
+            $fromProfile = $false
+            if ($file -ne '' -and $installDirNorm -ne '') {
+                $fileNorm = $file.ToLower().Replace([char]92, [char]47)
+                if ($fileNorm.StartsWith($installDirNorm + '/')) { $fromProfile = $true }
+            }
+            if (-not $fromProfile) {
+                $collisions += ($name + ' (not from this profile' + $(if ($file -ne '') { ': ' + $file } else { ' (no file)' }) + ')')
+            }
+        }
+        if ($collisions.Count -eq 0) {
+            $rows['ActualCollisions'] = 'none detected among the ' + $activeWrapperList.Count + ' active wrappers'
+        } else {
+            $rows['ActualCollisions'] = ('{0} active wrapper(s) do not come from this profile: {1}' -f $collisions.Count, (& $shortList $collisions))
+        }
+
         # --- Output --------------------------------------------------------
         if ($jsonMode) {
             $jsonText = ''
@@ -1175,27 +1439,21 @@ function ux {
             $failures = $failures + 1
         }
 
-        # --- 3. every wrapper resolves to Function -------------------------
-        $wrapperNames = @()
-        $shadowNames = @()
-        try {
-            $declaredWrappers = & $stateValue 'WrapperNames' @()
-            foreach ($name in @($declaredWrappers)) {
-                if ($null -ne $name -and [string]$name -ne '') { $wrapperNames += [string]$name }
-            }
-            $declaredShadow = & $stateValue 'ShadowExtra' @()
-            foreach ($name in @($declaredShadow)) {
-                if ($null -ne $name -and [string]$name -ne '') { $shadowNames += [string]$name }
-            }
-        } catch { }
-        foreach ($name in $wrapperNames) { $shadowNames += $name }
-
-        if ($wrapperNames.Count -eq 0) {
-            & $writeCheck $false 'wrapper list available' '$global:Ux.WrapperNames is empty or missing'
+        # --- 3. every ACTIVE wrapper resolves to Function ------------------
+        # The gate (lib/00-core.ps1) decides which wrappers are on; a gated-but-
+        # inactive name is intentionally NOT this profile's command (native wins),
+        # so it is reported on its own GATED line, never PASS/FAIL/SKIP (the
+        # six-check-line invariant in test/45 depends on that).
+        $activeWrappers = @()
+        foreach ($name in @($activeWrapperList)) { if ($name -ne '') { $activeWrappers += [string]$name } }
+        if ($activeWrappers.Count -eq 0) {
+            # An empty active set is a misconfiguration (the gate is present but
+            # computed nothing), not a passing state: report it distinctly.
+            & $writeCheck $false 'active wrapper list available' 'the active wrapper set is empty (the activation gate is not configured)'
             $failures = $failures + 1
         } else {
             $badWrappers = @()
-            foreach ($name in $wrapperNames) {
+            foreach ($name in $activeWrappers) {
                 $resolved = @()
                 try { $resolved = @(Get-Command -Name $name -ErrorAction SilentlyContinue) } catch { $resolved = @() }
                 if ($resolved.Count -eq 0) {
@@ -1207,16 +1465,25 @@ function ux {
                 if ($resolvedType -ne 'Function') { $badWrappers += ($name + ' (' + $resolvedType + ')') }
             }
             if ($badWrappers.Count -eq 0) {
-                & $writeCheck $true ('all ' + $wrapperNames.Count + ' wrappers resolve to CommandType Function') ''
+                & $writeCheck $true ('all ' + $activeWrappers.Count + ' active wrappers resolve to CommandType Function') ''
                 $passes = $passes + 1
             } else {
-                $okCount = $wrapperNames.Count - $badWrappers.Count
-                & $writeCheck $false ('wrappers resolve to CommandType Function (' + $okCount + '/' + $wrapperNames.Count + ')') (& $shortList $badWrappers)
+                $okCount = $activeWrappers.Count - $badWrappers.Count
+                & $writeCheck $false ('active wrappers resolve to CommandType Function (' + $okCount + '/' + $activeWrappers.Count + ')') (& $shortList $badWrappers)
                 $failures = $failures + 1
+            }
+            foreach ($name in @($gatedWrapperList)) {
+                Write-Host ('  GATED {0} - native, opt in with UX_SHADOW={1}' -f $name, $name)
             }
         }
 
-        # --- 4. no shadowing alias survives --------------------------------
+        # --- 4. no shadowing alias survives for the active set -------------
+        # Scoped the same way as check 3: a gated name keeps its native alias on
+        # purpose, so it must not count as a failure (this is what makes `cd` stop
+        # failing under the default configuration).
+        $shadowNames = @()
+        foreach ($name in @($activeWrappers)) { $shadowNames += $name }
+        foreach ($name in @($shadowExtraActiveList)) { $shadowNames += $name }
         $aliasLeft = @()
         foreach ($name in $shadowNames) {
             $all = @()
@@ -1236,6 +1503,20 @@ function ux {
         } else {
             & $writeCheck $false 'no shadowing alias remains' ('aliases still shadow: ' + (& $shortList $aliasLeft))
             $failures = $failures + 1
+        }
+        # Gated-but-inactive ShadowExtra names keep their native alias on purpose.
+        $gatedShadowExtra = @()
+        try {
+            $allExtra = @()
+            foreach ($name in @(& $stateValue 'ShadowExtra' @())) {
+                if ($null -ne $name -and [string]$name -ne '') { $allExtra += [string]$name }
+            }
+            foreach ($name in $allExtra) {
+                if (@($shadowExtraActiveList) -notcontains $name) { $gatedShadowExtra += $name }
+            }
+        } catch { }
+        foreach ($name in @($gatedShadowExtra)) {
+            Write-Host ('  GATED {0} - native, opt in with UX_SHADOW={1}' -f $name, $name)
         }
 
         # --- 5. runtime files present --------------------------------------
@@ -1361,6 +1642,63 @@ function ux {
             $exitCode = 1
         }
         Write-Host ''
+    }
+
+    elseif ($verb -eq 'activation') {
+        # The discoverable answer to "which wrappers are on, and how do I turn the rest
+        # on?" Takes NO flags: a stray flag or positional token is ignored (not an error),
+        # so `ux activation` and `ux activation -h` both print the state. Exit 0 always.
+        $activeCount = @($activeWrapperList).Count
+        $totalCount = 0
+        try {
+            foreach ($name in @(& $stateValue 'WrapperNames' @())) {
+                if ($null -ne $name -and [string]$name -ne '') { $totalCount = $totalCount + 1 }
+            }
+        } catch { }
+        $activeText = ($activeWrapperList -join ', ')
+        if ($activeText -eq '') { $activeText = '(none)' }
+        $gatedText = ($gatedWrapperList -join ', ')
+        if ($gatedText -eq '') { $gatedText = '(none)' }
+        $gatedExtra = @()
+        try {
+            foreach ($name in @(& $stateValue 'ShadowExtra' @())) {
+                if ($null -ne $name -and [string]$name -ne '' -and @($shadowExtraActiveList) -notcontains $name) { $gatedExtra += [string]$name }
+            }
+        } catch { }
+
+        $settingLine = ''
+        if ($shadowSettingValue -eq '') {
+            $settingLine = 'commands.shadow = ' + "''" + ' (no opt-in; native wins for the gated names)'
+        } else {
+            $settingLine = 'effective setting = ' + $shadowSettingValue
+            try {
+                if ($null -ne $env:UX_SHADOW -and [string]$env:UX_SHADOW -ne '') { $settingLine = $settingLine + '  (UX_SHADOW this session)' }
+            } catch { }
+        }
+
+        Write-Host ''
+        Write-Host ('unix-powershell activation  (version {0})' -f $profileVersion)
+        Write-Host ''
+        & $writeRow 'active' ([string]$activeCount + ' of ' + [string]$totalCount + ' wrappers') 14
+        & $writeRow 'active names' $activeText 14
+        & $writeRow 'gated' ([string]$gatedWrapperList.Count + ' - native wins by default: ' + $gatedText) 14
+        if ($gatedExtra.Count -gt 0) {
+            & $writeRow 'gated aliases' (($gatedExtra -join ', ') + ' - preserved by default') 14
+        }
+        & $writeRow 'setting' $settingLine 14
+        if ($gatedWrapperList.Count -gt 0) {
+            $optInNames = ($gatedWrapperList -join ',')
+            # Quoted on purpose: an unquoted rm,mv reaches the verb as two positional
+            # arguments, which the CLI joins with spaces, and the old code silently
+            # stored "rm mv" - usable, but not what the printed command promised.
+            & $writeRow 'opt in' ('set UX_SHADOW=' + $optInNames + ' for this session, or: ux config set commands.shadow ' + [string][char]39 + $optInNames + [string][char]39) 14
+        } else {
+            & $writeRow 'opt in' 'none (every wrapper is already active)' 14
+        }
+        Write-Host ''
+        Write-Host 'note: activation is decided at load time - start a new shell to apply a changed setting.'
+        Write-Host ''
+        $exitCode = 0
     }
 
     elseif ($verb -eq 'theme') {
@@ -1635,10 +1973,12 @@ function ux {
                                 $state = & $stateGet
                                 if ($null -ne $state) { $state['Config'] = $reloaded }
                                 Write-Host 'config edit: config reloaded into this session'
+                                Write-Host 'note: a changed commands.shadow only changes which wrappers are active in a NEW shell - this reload updates the config value, not the active set in this session.'
                                 $exitCode = 0
                             }
                         } else {
                             Write-Host 'config edit: saved; run ux reload to apply it (Read-UxConfigFile is unavailable)'
+                            Write-Host 'note: a changed commands.shadow only changes which wrappers are active in a NEW shell (activation is decided at load time).'
                             $exitCode = 0
                         }
                     } catch {
@@ -1736,7 +2076,14 @@ function ux {
                 # number would describe the whole function table instead of this profile.
                 $promoteNames = @{}
                 try {
-                    foreach ($name in @(& $stateValue 'WrapperNames' @())) {
+                    # Promote only the ACTIVE wrappers (read from the fresh $global:Ux the
+                    # dot-source just rebuilt, i.e. the post-reload active set). A gated
+                    # (native-wins) wrapper must NOT be lifted into the global scope by a
+                    # reload: functions beat applications, so promoting it would silently
+                    # re-activate the gate - the exact thing `ux reload` must not do.
+                    # Pre-gate this is a no-op (active == every wrapper). The helper family,
+                    # ux and prompt are still always promoted via the names/prefixes below.
+                    foreach ($name in @(& $activeWrapperNames)) {
                         if ($null -ne $name -and [string]$name -ne '') { $promoteNames[[string]$name] = $true }
                     }
                 } catch { }
@@ -1767,6 +2114,8 @@ function ux {
                     'Split-Ux'
                     'Write-Ux'
                     'Limit-Ux'
+                    # lib/05-args.ps1 strict flag validation (PLAN-HARDENING.md section 5)
+                    'Assert-Ux'
                 )
 
                 $promoted = 0
@@ -1816,6 +2165,32 @@ function ux {
                     } else {
                         Write-Host ('note: the previous snapshot was empty, so nothing had to be carried over (' + $snapshotTotal + ' snapshot entries now).')
                     }
+
+                    # Which wrappers are active is decided at load time (lib/00-core.ps1
+                    # step 2b), and a reload does NOT re-evaluate the gate in either
+                    # direction: activating works (the promotion above lifts the function
+                    # into the global scope) but deactivating is a measured no-op (Remove-Item
+                    # Function:\global:x from this child scope silently does nothing), so a
+                    # wrapper cannot be turned off without a new shell. Be honest about that.
+                    if ($gateActive) {
+                        $recomputedActive = @()
+                        try { $recomputedActive = @(& $activeWrapperNames) } catch { $recomputedActive = @() }
+                        $beforeSet = @{}
+                        foreach ($n in @($activeWrapperList)) { $beforeSet[[string]$n] = $true }
+                        $recomputedSet = @{}
+                        foreach ($n in $recomputedActive) { $recomputedSet[[string]$n] = $true }
+                        $wouldAdd = @()
+                        foreach ($n in $recomputedActive) { if (-not $beforeSet.ContainsKey([string]$n)) { $wouldAdd += [string]$n } }
+                        $wouldRemove = @()
+                        foreach ($n in @($activeWrapperList)) { if (-not $recomputedSet.ContainsKey([string]$n)) { $wouldRemove += [string]$n } }
+                        if ($wouldAdd.Count -gt 0 -or $wouldRemove.Count -gt 0) {
+                            $changeParts = @()
+                            if ($wouldAdd.Count -gt 0) { $changeParts += 'activate ' + (& $shortList $wouldAdd) }
+                            if ($wouldRemove.Count -gt 0) { $changeParts += 'deactivate ' + (& $shortList $wouldRemove) }
+                            Write-Host ('note: the current setting would ' + ($changeParts -join '; ') + ' - start a new shell to apply it.')
+                        }
+                    }
+                    Write-Host 'note: which wrappers are active is decided at load time - start a new shell to change activation.'
                     $exitCode = 0
                 } else {
                     try { $global:UxLoaded = $true } catch { }
@@ -2045,6 +2420,7 @@ function ux {
             }
             if ($restored) {
                 Write-Host ('restore-aliases: replayed ' + $snapshotCount + ' snapshot entries (aliases resolve before functions, so the originals win again)')
+                Write-Host 'note: this restores the snapshot taken at load; it does not change which wrappers are active - activation is decided at load time (start a new shell to change it).'
                 $exitCode = 0
             } else {
                 Write-Host ('restore-aliases: replay failed: ' + $restoreError) -ForegroundColor Red

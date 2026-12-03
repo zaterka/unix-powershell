@@ -31,7 +31,9 @@
 #   Test-UxCommandOnPath, ConvertTo-UxHashtable, Get-UxConfig, Set-UxConfig, Save-UxConfig,
 #   Get-UxDefaultConfig, Get-UxConfigDefaultValue, Read-UxConfigFile, Merge-UxConfig,
 #   Initialize-UxConfig, Get-UxCaps, Initialize-UxCaps, Test-UxInteractive, Write-UxDebug,
-#   Remove-UxShadowedCommands, Restore-UxShadowedCommands
+#   Remove-UxShadowedCommands, Restore-UxShadowedCommands, Test-UxProtectedPath,
+#   Test-UxTreeSafeToRemove, Test-UxReparseGuardRequired
+#   Get-UxActiveWrapperNames, Get-UxUnshadowNames, Get-UxWrapperSelection
 #
 
 function Get-UxEsc {
@@ -183,6 +185,13 @@ function Get-UxDefaultConfig {
         ui      = @{
             color  = 'auto'
             banner = $true
+        }
+        # Activation gate (PLAN-HARDENING.md section 20). Comma-separated string, not an
+        # array: an empty-array default is unrolled by Get-UxConfigDefaultValue (so
+        # `ux config get` would exit 1) and Set-UxConfig stores arrays as "rm mv".
+        # '' means "native wins": gated wrappers stay inert until opted in.
+        commands = @{
+            shadow = ''
         }
     }
 }
@@ -596,8 +605,119 @@ function Write-UxDebug {
     } catch { }
 }
 
+function Get-UxWrapperSelection {
+    # Raw activation opt-in text: UX_SHADOW overrides config commands.shadow for the
+    # session. Never throws; a wrong-typed config value degrades to '' (native wins).
+    try {
+        if ($null -ne $env:UX_SHADOW -and ([string]$env:UX_SHADOW) -ne '') { return [string]$env:UX_SHADOW }
+    } catch { }
+    $text = ''
+    try { $text = [string](Get-UxConfig -Path 'commands.shadow' -Default '') } catch { $text = '' }
+    return $text
+}
+
+function Get-UxRequestedNames {
+    # Canonical requested names, limited to -Candidates. 'all' selects every candidate.
+    # Splits on commas, trims, lowercases, drops empties and duplicates, ignores unknown
+    # names (noted only under UX_DEBUG=1). Never throws.
+    param($Candidates = @())
+
+    $requested = @()
+    $all = $false
+    try {
+        $text = [string](Get-UxWrapperSelection)
+        if ($text -eq '') { return @() }
+        # Commas and/or whitespace: `ux config set commands.shadow rm,mv` arrives as an
+        # array which the CLI joins with spaces, and a hand-edited config.json may use
+        # either form. Both mean the same thing.
+        foreach ($token in ($text -split '[,\s]+')) {
+            $name = $token.Trim().ToLowerInvariant()
+            if ($name -eq '') { continue }
+            if ($name -eq 'all') { $all = $true; continue }
+            $known = $false
+            foreach ($candidate in @($Candidates)) {
+                if ([string]$candidate -eq $name) { $known = $true; break }
+            }
+            if ($known) {
+                if ($requested -notcontains $name) { $requested += $name }
+            } else {
+                Write-UxDebug ('activation: ignoring unknown name in UX_SHADOW/commands.shadow: ' + $name)
+            }
+        }
+    } catch { return @() }
+
+    if ($all) {
+        $everything = @()
+        foreach ($candidate in @($Candidates)) { $everything += [string]$candidate }
+        return $everything
+    }
+    return $requested
+}
+
+function Get-UxActiveWrapperNames {
+    # The wrappers that take effect in this session. $global:Ux.ActiveWrappers caches the
+    # answer once the profile has computed it ($null = "not computed yet", which is
+    # different from "nothing active"). Non-gated wrappers are always active; a gated one
+    # is active only when the user opted in, so a stock Windows session keeps its own
+    # ls/rm/mv/cd/mkdir/find/kill.
+    try {
+        $state = Get-UxState
+        if ($null -ne $state -and $state.ContainsKey('ActiveWrappers')) {
+            $cached = $state['ActiveWrappers']
+            if ($null -ne $cached) { return @($cached) }
+        }
+    } catch { }
+
+    $allNames = @()
+    $gatedNames = @()
+    try {
+        $state = Get-UxState
+        if ($null -ne $state) {
+            if ($state.ContainsKey('WrapperNames')) { $allNames = @($state['WrapperNames']) }
+            if ($state.ContainsKey('GatedWrappers')) { $gatedNames = @($state['GatedWrappers']) }
+        }
+    } catch { }
+
+    $requested = @(Get-UxRequestedNames -Candidates $gatedNames)
+    $active = @()
+    foreach ($name in $allNames) {
+        $nameText = [string]$name
+        $isGated = $false
+        foreach ($gatedName in $gatedNames) {
+            if ([string]$gatedName -eq $nameText) { $isGated = $true; break }
+        }
+        if (-not $isGated) {
+            $active += $nameText
+        } elseif ($requested -contains $nameText) {
+            $active += $nameText
+        }
+    }
+    return $active
+}
+
+function Get-UxUnshadowNames {
+    # The stock aliases this profile stops pointing at Invoke-WebRequest/Get-Content
+    # (ShadowExtra: curl, wget, type). Also gated: removing `type` makes `type file`
+    # fail, so it only happens when the user asks for it (or for 'all').
+    $extras = @()
+    try {
+        $state = Get-UxState
+        if ($null -ne $state -and $state.ContainsKey('ShadowExtra')) { $extras = @($state['ShadowExtra']) }
+    } catch { $extras = @() }
+    return @(Get-UxRequestedNames -Candidates $extras)
+}
+
 function Remove-UxShadowedCommands {
-    # Snapshots every Alias/Function that currently shadows a wrapper name, then removes it.
+    # Snapshots every Alias/Function that currently shadows a wrapper name, then removes the
+    # ones this session will actually replace.
+    #
+    # -ActiveNames is the activation gate (PLAN-HARDENING.md section 20): the snapshot always
+    # records everything found, so `ux restore-aliases` stays faithful, but only names in this
+    # list are removed. Omitted (-null) means "remove everything", which is the historical
+    # behaviour the core tests exercise. Passing an empty list means "remove nothing", which is
+    # what a session with no opt-in must do: deleting the curl/wget/type aliases or the built-in
+    # mkdir function is exactly the stock-behaviour change this gate exists to prevent.
+    param([string[]]$ActiveNames = $null)
     # Fast path: an alias is a direct dictionary lookup (Get-Alias); Get-Command -All per name
     # costs ~90 ms for 25 names because it enumerates command resolution for each. Get-Command
     # is only used for the names that are FUNCTIONS in a stock Windows 5.1 session
@@ -669,6 +789,15 @@ function Remove-UxShadowedCommands {
                         ScriptBlock = $scriptBlock
                     }
                 }
+
+                $shouldRemove = $true
+                if ($null -ne $ActiveNames) {
+                    $shouldRemove = $false
+                    foreach ($activeName in @($ActiveNames)) {
+                        if ([string]$activeName -eq $commandName) { $shouldRemove = $true; break }
+                    }
+                }
+                if (-not $shouldRemove) { continue }
 
                 if ($commandType -eq 'Alias') {
                     Remove-Item -LiteralPath ('Alias:\' + $commandName) -Force -ErrorAction SilentlyContinue
@@ -754,5 +883,201 @@ $global:Ux = @{
     LastOk              = $true
     WrapperNames        = @('ls', 'll', 'la', 'cd', 'touch', 'mkdir', 'rm', 'mv', 'grep', 'find', 'head', 'tail', 'wc', 'which', 'env', 'export', 'unset', 'kill', 'unzip')
     ShadowExtra         = @('curl', 'wget', 'type')
+    # Activation gate: names a stock session may already resolve. Inert until opted in
+    # through UX_SHADOW / commands.shadow (PLAN-HARDENING.md section 20).
+    GatedWrappers       = @('ls', 'cd', 'mkdir', 'rm', 'mv', 'find', 'kill')
+    ActiveWrappers      = $null
     ProfileBlockVersion = '0.1.0'
+}
+
+# ---------------------------------------------------------------------------
+# filesystem safety (PLAN-HARDENING.md section 6 - subsystem B)
+# Shared refusal/inspection gate used by rm and ux uninstall. Every function
+# in this section never throws: callers rely on the returned result object.
+# The path refusals live here (not in the wrappers) so rm and ux uninstall
+# share one gate, and the tree inspection fails closed: an unreadable subtree
+# is reported, never read as empty.
+# ---------------------------------------------------------------------------
+
+function Test-UxProtectedPath {
+    # Shared refusal gate for destructive path operands. Refuses, in order:
+    #   1. a path made only of separators ('/', '//' - any host, '\' on Windows)
+    #   2. a drive root ('C:', 'C:\' - refused on every host by design)
+    #   3. a UNC share root ('\\server\share' - refused on every host)
+    #   4. '.' / '..' in any spelling ('.', './', '..', '../', '.\' , '..\')
+    #   5. $HOME (the raw operand, or the -Item FullName when -Item is given)
+    # Checks 1-4 run on the raw operand string BEFORE anything that depends on
+    # Get-Item succeeding; only the home check consults the resolved path.
+    # FullName is returned normalised: backslashes become forward slashes and
+    # trailing separators are stripped (a separator-only path therefore
+    # normalises to ''); the home comparison is case-insensitive on Windows.
+    # Never throws: an unexpected error refuses the path instead of passing it.
+    param(
+        [Parameter(Position = 0)][string]$Path = '',
+        [Parameter(Position = 1)] $Item = $null
+    )
+
+    function Get-UxPathNormalized {
+        param([string]$Value)
+        $normalized = $Value -replace '\\', '/'
+        $normalized = $normalized -replace '/+$', ''
+        return $normalized
+    }
+
+    $onWindows = $false
+    try { if ($env:OS -eq 'Windows_NT') { $onWindows = $true } } catch { }
+
+    try {
+        # 1. Root path: both separator characters, before normalisation could
+        #    collapse a separator-only string to the empty one.
+        if ($Path -match '^[\\/]+$') {
+            return @{ Ok = $false; Reason = 'it is a root path'; FullName = (Get-UxPathNormalized -Value $Path) }
+        }
+
+        $raw = Get-UxPathNormalized -Value $Path
+
+        # 2. Drive root ('C:\' and 'C:/' normalise to 'C:').
+        if ($raw -match '^[A-Za-z]:$') {
+            return @{ Ok = $false; Reason = 'it is a drive root'; FullName = $raw }
+        }
+
+        # 3. UNC share root (exactly two leading separators, then server, share).
+        if ($raw -match '^//[^/]+/[^/]+$') {
+            return @{ Ok = $false; Reason = 'it is a share root'; FullName = $raw }
+        }
+
+        # 4. '.' / '..' in any spelling. Not just the whole operand: GNU refuses any
+        #    operand whose LAST component is '.' or '..' ("refusing to remove '.' or
+        #    '..' directory"), because "victim/sub/.." silently means "victim".
+        if ($raw -eq '.' -or $raw -eq '..' -or $raw -match '/\.$' -or $raw -match '/\.\.$') {
+            return @{ Ok = $false; Reason = 'it is ''.'' or ''..'''; FullName = $raw }
+        }
+
+        # 5. Home directory, compared on the resolved path when -Item is given.
+        $candidate = $Path
+        if ($null -ne $Item) {
+            try { $candidate = [string]$Item.FullName } catch { $candidate = $Path }
+        }
+        $candidateNorm = Get-UxPathNormalized -Value $candidate
+        $homeNorm = Get-UxPathNormalized -Value (Get-UxHome)
+        if ($homeNorm -ne '') {
+            $a = $candidateNorm
+            $b = $homeNorm
+            if ($onWindows) { $a = $a.ToLower(); $b = $b.ToLower() }
+            if ($a -eq $b) {
+                return @{ Ok = $false; Reason = 'it is the home directory'; FullName = $candidateNorm }
+            }
+        }
+
+        return @{ Ok = $true; Reason = ''; FullName = $candidateNorm }
+    } catch {
+        return @{ Ok = $false; Reason = 'cannot validate path'; FullName = $Path }
+    }
+}
+
+function Test-UxTreeSafeToRemove {
+    # Fail-closed inspection of a directory tree before a recursive delete
+    # (rm with the reparse guard, and ux uninstall). Walks the tree level by
+    # level with TWO PLAIN ARRAYS (a current frontier and a next frontier):
+    # no System.Collections.* type is instantiated, because ConstrainedLanguage
+    # blocks New-Object on them and this helper runs on the uninstall path
+    # where CLM is a supported host.
+    #
+    # Rules:
+    #   * non-container input (or no input at all) -> Safe = $true, there is no
+    #     tree for Remove-Item -Recurse to descend
+    #   * a node is checked for being a reparse point BEFORE it is enumerated,
+    #     and a reparse point is never enumerated - so a link that points back
+    #     into the tree can neither hide a reparse point nor loop the walk
+    #   * reparse detection prefers the LinkType/Target properties (looked up
+    #     through PSObject.Properties, which returns $null on 5.1 where they do
+    #     not exist, and is safe under Set-StrictMode) and falls back to the
+    #     ReparsePoint attribute, present on both PowerShell generations
+    #   * enumeration uses Get-ChildItem -LiteralPath <dir> -Force -ErrorAction
+    #     Stop, and there is no -ErrorAction SilentlyContinue anywhere in this
+    #     function: ANY throw fails the inspection closed
+    #
+    # Result: @{ Safe = [bool]; Reason = [string] } with Reason '' when Safe.
+    # Never throws. No counters are returned (nothing consumes them).
+    param(
+        [Parameter(Position = 0)] $Item = $null
+    )
+
+    function Test-UxNodeReparse {
+        param($Node)
+        try {
+            $linkType = $Node.PSObject.Properties['LinkType']
+            if ($null -ne $linkType -and $null -ne $linkType.Value) { return $true }
+            $target = $Node.PSObject.Properties['Target']
+            if ($null -ne $target -and $null -ne $target.Value) { return $true }
+        } catch { }
+        try {
+            $attributes = $Node.Attributes
+            if ($null -ne $attributes -and ([string]$attributes) -match 'ReparsePoint') { return $true }
+        } catch { }
+        return $false
+    }
+
+    $itemIsContainer = $false
+    try {
+        if ($null -ne $Item) { $itemIsContainer = $Item.PSIsContainer }
+    } catch {
+        $message = ''
+        try { $message = [string]$_.Exception.Message } catch { $message = [string]$_ }
+        return @{ Safe = $false; Reason = ('cannot inspect the item: ' + $message) }
+    }
+    if (-not $itemIsContainer) { return @{ Safe = $true; Reason = '' } }
+
+    $current = @($Item)
+    $full = ''
+    try {
+        while ($current.Count -gt 0) {
+            $next = @()
+            foreach ($node in $current) {
+                if ($null -eq $node) { continue }
+                try { $full = [string]$node.FullName } catch { $full = '' }
+
+                # Reparse check first, enumeration second: a reparse point is
+                # reported and never enumerated.
+                if (Test-UxNodeReparse -Node $node) {
+                    return @{ Safe = $false; Reason = ('the tree contains a reparse point: ' + $full) }
+                }
+
+                $isContainer = $false
+                try { $isContainer = $node.PSIsContainer } catch { $isContainer = $false }
+                if (-not $isContainer) { continue }
+
+                $children = @()
+                try {
+                    $children = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop)
+                } catch {
+                    $message = ''
+                    try { $message = [string]$_.Exception.Message } catch { $message = [string]$_ }
+                    return @{ Safe = $false; Reason = ('cannot inspect ' + $full + ': ' + $message) }
+                }
+                if ($children.Count -gt 0) { $next += $children }
+            }
+            $current = $next
+        }
+        return @{ Safe = $true; Reason = '' }
+    } catch {
+        $message = ''
+        try { $message = [string]$_.Exception.Message } catch { $message = [string]$_ }
+        return @{ Safe = $false; Reason = ('cannot inspect ' + $full + ': ' + $message) }
+    }
+}
+
+function Test-UxReparseGuardRequired {
+    # True when the strict tree inspection (Test-UxTreeSafeToRemove) must run
+    # before a recursive delete: always on Windows PowerShell 5.1 (whose
+    # Remove-Item -Recurse follows junctions/symlinks) and, on any host, when
+    # the user opts in with UX_REPARSE_GUARD=1. PowerShell 7's Remove-Item
+    # -Recurse does not follow links (measured), so the guard is off there by
+    # default. Kept as a separate function so the refusal path is mockable in
+    # the tests on hosts where 5.1 semantics do not apply. Never throws.
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6) { return $true }
+        if ($env:UX_REPARSE_GUARD -eq '1') { return $true }
+    } catch { }
+    return $false
 }

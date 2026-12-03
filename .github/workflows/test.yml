@@ -9,23 +9,53 @@ on:
 
 jobs:
   pester:
-    # Native amd64: avoids the arm64 emulation segfault that makes the pwsh
-    # alpine image unusable locally, and is the fastest path for CI.
-    runs-on: ubuntu-latest
+    # Primary target: the Windows runner running powershell.exe, i.e. Windows
+    # PowerShell 5.1 - the documented deployment baseline, and the first leg to
+    # read when anything is red. The other two legs keep the promise for the
+    # other supported PowerShell generation and for the platform the suite
+    # develops against (F04).
+    # The matrix is blocking by design (D3): the project ships for every host
+    # in the matrix, so a red leg must stop the merge. fail-fast stays off so
+    # that one red leg never cancels the evidence the other two would give.
+    name: pester (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, label: windows-powershell-5.1, shell: powershell }
+          - { os: windows-latest, label: windows-pwsh-7, shell: pwsh }
+          - { os: ubuntu-latest, label: ubuntu-pwsh-7, shell: pwsh }
     steps:
       - uses: actions/checkout@v4
 
       - name: Show PowerShell version
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: $PSVersionTable | Out-String | Write-Host
 
+      # The pwsh legs ship TLS 1.2, the NuGet provider and a trusted PSGallery.
+      # Windows PowerShell 5.1 needs all three bootstrapped before it can
+      # download anything, so this step only runs on that leg.
+      - name: Bootstrap module installation for Windows PowerShell 5.1
+        if: ${{ matrix.shell == 'powershell' }}
+        shell: ${{ matrix.shell }}
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser
+          if (-not (Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue)) {
+              Register-PSRepository -Name PSGallery -InstallationPolicy Unrestricted
+          }
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+
+      # -SkipPublisherCheck is required to replace the inbox Pester 3.4 on 5.1.
       - name: Install Pester
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: |
           Install-Module Pester -Scope CurrentUser -RequiredVersion 5.7.1 -Force -SkipPublisherCheck -ErrorAction Stop
 
       - name: Run Pester suite
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: ./test/Run-Tests.ps1 -CI
 
   ascii-guard:

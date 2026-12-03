@@ -281,6 +281,24 @@ Describe 'Constraint: ConstrainedLanguage safety' {
         }
         $offenders -join ', ' | Should -Be '' -Because 'arbitrary .NET types are blocked in ConstrainedLanguage and may be absent on 5.1'
     }
+
+    It 'does not instantiate System.Collections types in the runtime path' {
+        # CLM allows only core types: New-Object System.Collections.* throws on a
+        # constrained machine, and the uninstall path (rm / ux uninstall) must work
+        # there, so no runtime file may construct a .NET collection type at all.
+        $offenders = @()
+        $libDir = Join-Path $script:Root 'lib'
+        if (Test-Path -LiteralPath $libDir) {
+            foreach ($file in (Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' -ErrorAction SilentlyContinue)) {
+                $text = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction SilentlyContinue
+                if ($null -eq $text) { continue }
+                if ($text.Contains('New-Object System.Collections.')) {
+                    $offenders += ('lib/' + $file.Name)
+                }
+            }
+        }
+        $offenders -join ', ' | Should -Be '' -Because 'ConstrainedLanguage blocks New-Object on non-core collection types'
+    }
 }
 
 Describe 'Constraint: version and packaging' {
@@ -345,5 +363,65 @@ Describe 'Constraint: version and packaging' {
         if ($listed -notcontains 'ux.ps1') { $missing += 'ux.ps1' }
 
         $missing -join ', ' | Should -Be '' -Because 'a lib file that is not in the manifest never reaches the user'
+    }
+}
+
+Describe 'Constraint: CI runs the blocking three-leg matrix' {
+    # PLAN-HARDENING.md F04 / R18: the workflow must stay a blocking matrix of
+    # exactly the three supported hosts. These checks assert the shape of the
+    # file (row counts, labels, flags), not its wording, so comments and step
+    # text can change freely.
+    BeforeAll {
+        $script:CiWorkflow = Join-Path $script:Root '.github/workflows/test.yml'
+        $script:CiLines = @()
+        if (Test-Path -LiteralPath $script:CiWorkflow) {
+            $script:CiLines = @(Get-Content -LiteralPath $script:CiWorkflow)
+        }
+    }
+
+    It 'declares exactly three matrix legs' {
+        if (-not $script:CiLines) {
+            Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'
+        }
+        $legs = @($script:CiLines | Where-Object { $_ -match '^\s*-\s*\{\s*os:' })
+        $legs.Count | Should -Be 3 -Because 'F04 covers exactly the three supported hosts, no more, no fewer'
+    }
+
+    It 'runs the pester job on the OS each matrix row picks' {
+        if (-not $script:CiLines) {
+            Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'
+        }
+        $runsOn = @($script:CiLines | Where-Object { $_ -match '^\s*runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$' })
+        $runsOn.Count | Should -Be 1 -Because 'the job must follow matrix.os instead of a hardcoded runner'
+    }
+
+    It 'targets the Windows runner exactly twice (one row per shell) and a Linux runner at least once' {
+        if (-not $script:CiLines) {
+            Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'
+        }
+        $windowsRows = @($script:CiLines | Where-Object { $_ -match 'windows-latest' })
+        $linuxRows = @($script:CiLines | Where-Object { $_ -match 'ubuntu-latest' })
+        $windowsRows.Count | Should -Be 2 -Because 'one row per Windows shell; a third row would be a duplicate leg'
+        $linuxRows.Count | Should -BeGreaterThan 0 -Because 'the Linux pwsh leg (and the ascii guard) need it'
+    }
+
+    It 'keeps the three legs individually identifiable by label' {
+        if (-not $script:CiLines) {
+            Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'
+        }
+        $missing = @()
+        foreach ($label in @('windows-powershell-5.1', 'windows-pwsh-7', 'ubuntu-pwsh-7')) {
+            $found = @($script:CiLines | Where-Object { $_ -match ([regex]::Escape($label)) })
+            if ($found.Count -eq 0) { $missing += $label }
+        }
+        $missing -join ', ' | Should -Be '' -Because 'a red leg must be recognizable in the check run'
+    }
+
+    It 'is blocking: one red leg must not hide the others' {
+        if (-not $script:CiLines) {
+            Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'
+        }
+        $failFast = @($script:CiLines | Where-Object { $_ -match '^\s*fail-fast:\s*false\s*$' })
+        $failFast.Count | Should -BeGreaterThan 0 -Because 'fail-fast would cancel the evidence the other legs would give'
     }
 }

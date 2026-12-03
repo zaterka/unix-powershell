@@ -1,8 +1,18 @@
 #Requires -Version 5.1
 #
 # unix-powershell - lib/30-unix.ps1
-# The 19 Unix-style command wrappers: ls ll la cd touch mkdir rm mv grep find
-# head tail wc which env export unset kill unzip.
+# The 19 Unix-style command wrappers (19 defined, 12 active by default: the
+# activation gate, PLAN-HARDENING section 20, leaves ls cd mkdir rm mv find
+# kill inert until opted in; ll and la are always on - they run the shared
+# listing body Invoke-UxLs directly, so they keep working whatever the ls
+# wrapper resolves to): ls ll la cd touch mkdir rm mv grep find head tail wc
+# which env export unset kill unzip.
+#
+# Strict flags (PLAN-HARDENING section 5, review finding F01): every wrapper
+# runs Split-UxPowerShellStyleFlags BEFORE tokenizing, then Assert-UxFlags
+# (or Assert-UxRawFlags for which/env/export/unset/kill) against its own
+# allowlist, and returns before any mutation on a problem. rm and mv consume
+# -WhatIf; the other 17 reject it explicitly.
 #
 # Trimmed on purpose (see PLAN.md "Amendment"): ps, cat and cp are NOT wrapped, because a
 # stock PowerShell prompt already does what you would type - "ps name" is the Get-Process
@@ -42,47 +52,37 @@
 # Previous working directory for "cd -". $script: scope so the value survives between calls.
 $script:UxOldPwd = $null
 
-function ls {
+function Invoke-UxLs {
     <#
     .SYNOPSIS
-        List directory contents with Unix-style flags (maps to Get-ChildItem).
+        Internal listing body shared by ls, ll and la (PLAN-HARDENING section 20 J1).
     .DESCRIPTION
-        -a includes hidden items (Get-ChildItem -Force), -R recurses, -1 emits names only,
-        -d emits the item itself instead of its children, and -l is an accepted no-op:
-        PowerShell's default table output already is a long listing.
-
-        Items are returned as objects, never as formatted text, so
-        "ls -l | Select-Object -First 3" and "ls -l | Where-Object Length -gt 1mb" work.
-        Divergence: GNU ls prints columns; this returns FileInfo/DirectoryInfo objects.
-        Several paths are concatenated without GNU's directory headings, and -1 with -R
-        prints bare names without headings either. PowerShell does not expand shell globs,
-        so "ls *.txt" is a literal filename here; use Get-ChildItem -Path for wildcards.
-    .EXAMPLE
-        ls -la
-    .EXAMPLE
-        ls -1 -R
+        Takes the parsed argv from ConvertFrom-UxArgv and runs the listing. Not one
+        of the 19 wrappers: it exists so that ll and la can call the shared body
+        directly and keep working when the activation gate has removed the ls
+        wrapper function. The param block carries no [Parameter()] attributes on
+        purpose: even in a plain function, [Parameter()] flips Get-Command
+        CmdletBinding to true (measured on pwsh 7), and this body must stay as
+        plain as the 19 wrappers.
     #>
     param(
-        [switch]$All,
-        [switch]$Recurse
+        $Argv = $null
     )
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{
-        All       = 'a'
-        Recursive = 'r'
-        Recurse   = 'r'
-    }
     $flags = @{}
-    foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
-    if ($All) { $flags['a'] = $true }
-    if ($Recurse) { $flags['r'] = $true }
+    if ($null -ne $Argv -and $Argv -is [hashtable] -and $Argv.ContainsKey('Flags') -and $null -ne $Argv['Flags']) {
+        foreach ($key in $Argv['Flags'].Keys) { $flags[[string]$key] = $true }
+    }
 
     $showHidden = $flags.ContainsKey('a')
     $doRecurse = $flags.ContainsKey('r')
     $namesOnly = $flags.ContainsKey('1')
     $selfOnly = $flags.ContainsKey('d')
 
-    $paths = @($argv.Positional)
+    $paths = @()
+    if ($null -ne $Argv -and $Argv -is [hashtable] -and $Argv.ContainsKey('Positional')) {
+        $paths = @($Argv['Positional'])
+    }
     if ($paths.Count -eq 0) { $paths = @('.') }
 
     $failed = $false
@@ -127,29 +127,154 @@ function ls {
     if ($failed) { $global:LASTEXITCODE = 1 } else { $global:LASTEXITCODE = 0 }
 }
 
+function ls {
+    <#
+    .SYNOPSIS
+        List directory contents with Unix-style flags (maps to Get-ChildItem).
+    .DESCRIPTION
+        -a includes hidden items (Get-ChildItem -Force), -R recurses, -1 emits names only,
+        -d emits the item itself instead of its children, and -l is an accepted no-op:
+        PowerShell's default table output already is a long listing.
+
+        Items are returned as objects, never as formatted text, so
+        "ls -l | Select-Object -First 3" and "ls -l | Where-Object Length -gt 1mb" work.
+        Divergence: GNU ls prints columns; this returns FileInfo/DirectoryInfo objects.
+        Several paths are concatenated without GNU's directory headings, and -1 with -R
+        prints bare names without headings either. PowerShell does not expand shell globs,
+        so "ls *.txt" is a literal filename here; use Get-ChildItem -Path for wildcards.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
+    .EXAMPLE
+        ls -la
+    .EXAMPLE
+        ls -1 -R
+    #>
+    param(
+        [switch]$All,
+        [switch]$Recurse
+    )
+
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'ls'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'ls: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 2
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
+        All       = 'a'
+        Recursive = 'r'
+        Recurse   = 'r'
+    }
+    $check = Assert-UxFlags -Argv $argv -Command 'ls' -Allowed @('a', '1', 'd', 'l', 'r') -UsageExitCode 2
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
+    # The declared [switch] parameters merge into the parsed flags; the shared
+    # listing body (Invoke-UxLs) does the rest. ll and la call that body directly.
+    $flags = @{}
+    foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
+    if ($All) { $flags['a'] = $true }
+    if ($Recurse) { $flags['r'] = $true }
+    $argv['Flags'] = $flags
+
+    Invoke-UxLs -Argv $argv
+}
+
 function ll {
     <#
     .SYNOPSIS
-        Long listing: forwards every argument to "ls -l".
+        Long listing: the same listing as "ls -l".
     .DESCRIPTION
-        Forwarded tokens land in $args of ls and are tokenized there, so "ll -a" and
-        "ll -R /tmp" keep working. Output is objects, exactly like ls.
+        Runs the shared listing body (Invoke-UxLs) with the -l flag merged in, so it
+        keeps working even when the activation gate has removed the ls wrapper
+        function. -l is an accepted no-op (see ls); "ll -a" and "ll -R /tmp" work.
+        Output is objects, exactly like ls.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         ll /tmp
     #>
-    ls -l @args
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'll'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'll: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 2
+        return
+    }
+
+    # -l is prepended as a plain token so it flows through the tokenizer like
+    # anything else; the shared body treats it as its accepted no-op.
+    $argv = ConvertFrom-UxArgv -Tokens (@('-l') + @($pre.Tokens)) -ValueFlags @() -AliasMap @{
+        All       = 'a'
+        Recursive = 'r'
+        Recurse   = 'r'
+    }
+    $check = Assert-UxFlags -Argv $argv -Command 'll' -Allowed @('a', '1', 'd', 'l', 'r') -UsageExitCode 2
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
+    Invoke-UxLs -Argv $argv
 }
 
 function la {
     <#
     .SYNOPSIS
-        Long listing including hidden items: forwards every argument to "ls -la".
+        Long listing including hidden items: the same listing as "ls -la".
     .DESCRIPTION
-        Same object output as ls; see the divergence documented on ls.
+        Runs the shared listing body (Invoke-UxLs) with the -l and -a flags merged
+        in, so it keeps working even when the activation gate has removed the ls
+        wrapper function. Same object output as ls; see the divergence documented
+        on ls.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         la
     #>
-    ls -la @args
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'la'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'la: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 2
+        return
+    }
+
+    # -la is prepended as a plain token (see ll).
+    $argv = ConvertFrom-UxArgv -Tokens (@('-la') + @($pre.Tokens)) -ValueFlags @() -AliasMap @{
+        All       = 'a'
+        Recursive = 'r'
+        Recurse   = 'r'
+    }
+    $check = Assert-UxFlags -Argv $argv -Command 'la' -Allowed @('a', '1', 'd', 'l', 'r') -UsageExitCode 2
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
+    Invoke-UxLs -Argv $argv
 }
 
 function cd {
@@ -164,11 +289,32 @@ function cd {
         Divergence: a directory whose name starts with "-" cannot be entered without a
         quoted "./-name" path; PowerShell consumes the leading "--" separator before the
         wrapper sees it.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         cd /tmp
         cd -
     #>
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{}
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'cd'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'cd: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{}
+    $check = Assert-UxFlags -Argv $argv -Command 'cd' -Allowed @() -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
 
     $previous = $null
     if ($null -ne $script:UxOldPwd) { $previous = [string]$script:UxOldPwd }
@@ -242,11 +388,33 @@ function touch {
         An existing file or directory gets its LastWriteTime set to now; a missing path is
         created as an empty file. Missing parent directories are never created.
 
-        Divergence: -a and -m are not implemented; touch always updates the write time.
+        Divergence: -a, -m and -t are not implemented (rejected, not ignored); touch
+        always updates the write time.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         touch /tmp/new.txt
     #>
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{}
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'touch'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'touch: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{}
+    $check = Assert-UxFlags -Argv $argv -Command 'touch' -Allowed @() -UsageExitCode 1 -Mutating
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
 
     $paths = @($argv.Positional)
     if ($paths.Count -eq 0) {
@@ -298,6 +466,9 @@ function mkdir {
         -p creates missing parents and is silent when the directory already exists. Without
         -p, an existing directory is an error, exactly like Unix mkdir. An existing file at
         the target path is an error in both cases.
+
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         mkdir -p /tmp/a/b/c
     #>
@@ -305,10 +476,29 @@ function mkdir {
         [switch]$Parents
     )
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'mkdir'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'mkdir: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
         Parents = 'p'
         Parent  = 'p'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'mkdir' -Allowed @('p') -UsageExitCode 1 -Mutating
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     if ($Parents) { $flags['p'] = $true }
@@ -368,41 +558,65 @@ function rm {
     .SYNOPSIS
         Remove files and, with -r, directory trees (Remove-Item), Unix-style.
     .DESCRIPTION
-        Always non-interactive: Remove-Item runs with -Confirm:$false and -Force. A directory
-        without -r is refused with "Is a directory" instead of letting Remove-Item prompt
-        (a bare Remove-Item on a non-empty directory prompts, and in a non-interactive
-        session aborts with "Object reference not set...", which -ErrorAction SilentlyContinue
-        does not suppress).
+        Flags: -r/--recursive, -f/--force, -i/--interactive and -WhatIf. -r is
+        required for directories. -f suppresses "No such file or directory" and
+        read-only prompts. -i asks "rm: remove '<full>'? [y/N]" per operand; y/yes
+        (case-insensitive) removes the operand, anything else skips it (exit code
+        unaffected by a skip). In a non-interactive host -i refuses with exit 1
+        instead of prompting and hanging. -WhatIf prints "rm: would remove
+        '<full>'" on the success stream and touches nothing. Between -f and -i the
+        last given flag wins, as in GNU (rm -f -i prompts, rm -i -f does not).
 
-        Safety refusals: the drive roots, UNC share roots and $HOME that can be resolved are
-        refused. On Windows PowerShell 5.1 a recursive delete is refused when the target or
-        any descendant carries the ReparsePoint attribute, because Remove-Item -Recurse would
-        follow a junction/symlink on 5.1 and can destroy the link target.
+        Safety refusals: the paths the shared gate refuses (a path made only of
+        separators, a drive root, a UNC share root, $HOME, and '.'/'..' in any
+        spelling) are refused with "rm: refusing to remove '<path>': <reason>".
+        When the reparse guard is on (Windows PowerShell 5.1 by default, any host
+        with UX_REPARSE_GUARD=1), a recursive delete is additionally refused when
+        the tree contains a reparse point or cannot be inspected: Remove-Item
+        -Recurse follows junctions/symlinks on 5.1, and an unreadable subtree must
+        never be read as empty.
 
-        -f suppresses "No such file or directory" and read-only prompts; -r is required for
-        directories. Divergence: -d (remove empty directories) is not implemented, and
-        Remove-Item aborts a tree at the first locked item instead of continuing like GNU
-        rm -rf (other operands are still attempted).
+        Any other option is rejected; an option this wrapper does not implement
+        never changes anything. Divergence: -d (remove empty directories) is not
+        implemented, and Remove-Item aborts a tree at the first locked item
+        instead of continuing like GNU rm -rf (other operands are still
+        attempted).
     .EXAMPLE
         rm -rf /tmp/build
+    .EXAMPLE
+        rm -i /tmp/build
     #>
-    param(
-        [switch]$Recurse,
-        [switch]$Force
-    )
-
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{
-        Recursive = 'r'
-        Recurse   = 'r'
-        Force     = 'f'
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'rm'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
     }
+    $dryRun = $pre.WhatIf
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
+        Recursive   = 'r'
+        Recurse     = 'r'
+        Force       = 'f'
+        Interactive = 'i'
+    }
+    $check = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f', 'i') -UsageExitCode 1 -Mutating
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
-    if ($Recurse) { $flags['r'] = $true }
-    if ($Force) { $flags['f'] = $true }
 
     $recursive = $flags.ContainsKey('r')
     $forceFlag = $flags.ContainsKey('f')
+
+    # Last-given wins between -f and -i (measured against GNU). The parsed
+    # hashtable cannot answer "which came last", so the raw tokens are scanned.
+    $lastFlag = Get-UxLastFlag -Tokens $pre.Tokens -Names @('f', 'i') -AliasMap @{ force = 'f'; interactive = 'i' }
+    $ask = ($lastFlag -eq 'i')
 
     $paths = @($argv.Positional)
     if ($paths.Count -eq 0) {
@@ -411,32 +625,24 @@ function rm {
         return
     }
 
-    $homeDirectory = ''
-    try { if ($HOME) { $homeDirectory = [string]$HOME } } catch { $homeDirectory = '' }
-    if ($homeDirectory -eq '') { $homeDirectory = [string]$env:USERPROFILE }
-    $normalizedHome = $homeDirectory -replace '[\\/]+$', ''
-
-    $isWindowsPowerShell51 = $false
-    try {
-        if ($PSVersionTable.PSVersion.Major -lt 6) { $isWindowsPowerShell51 = $true }
-    } catch {
-        $isWindowsPowerShell51 = $false
+    # -i in a non-interactive host refuses before any mutation (a dry run never
+    # prompts, so -WhatIf with -i still prints the would-remove lines).
+    if ($ask -and -not $dryRun -and -not (Test-UxInteractive)) {
+        Write-Error -Message 'rm: -i needs an interactive host; nothing was removed' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
     }
 
     $failed = $false
     foreach ($pathValue in $paths) {
         $path = [string]$pathValue
 
-        # A path made only of separators is a root request: refuse it before Get-Item,
-        # because PowerShell on Unix resolves "//" to a bizarre drive-relative location
-        # (for example "/opt/") instead of to "/".
-        if ($path -match '^[\\/]+$') {
-            Write-Error -Message ("rm: refusing to remove '{0}': it is a root path" -f $path) -ErrorAction Continue
-            $failed = $true
-            continue
-        }
-        if ($env:OS -eq 'Windows_NT' -and $path -match '^[A-Za-z]:$') {
-            Write-Error -Message ("rm: refusing to remove '{0}': it is a drive root in disguise; name the directory explicitly" -f $path) -ErrorAction Continue
+        # The shared refusal gate runs on the raw operand, before Get-Item: a
+        # separator-only root, a drive root, a share root, $HOME, or '.'/'..' in
+        # any spelling is refused no matter what Get-Item would resolve it to.
+        $gate = Test-UxProtectedPath -Path $path
+        if (-not $gate.Ok) {
+            Write-Error -Message ("rm: refusing to remove '{0}': {1}" -f $path, $gate.Reason) -ErrorAction Continue
             $failed = $true
             continue
         }
@@ -460,62 +666,34 @@ function rm {
 
         $full = [string]$item.FullName
 
-        # Refuse drive roots ("C:\", "C:"), the Unix root, and UNC share roots.
-        if ($full -match '^[A-Za-z]:[\\/]?$' -or $full -match '^[\\/]+$' -or $full -match '^\\\\[^\\]+\\[^\\]+\\?$') {
-            Write-Error -Message ("rm: refusing to remove '{0}': it is a drive or share root" -f $full) -ErrorAction Continue
+        if ($item.PSIsContainer -and -not $recursive) {
+            Write-Error -Message ("rm: cannot remove '{0}': Is a directory" -f $path) -ErrorAction Continue
             $failed = $true
             continue
         }
 
-        $normalizedFull = $full -replace '[\\/]+$', ''
-        if ($normalizedHome -ne '' -and $normalizedFull -eq $normalizedHome) {
-            Write-Error -Message ("rm: refusing to remove '{0}': it is the home directory" -f $full) -ErrorAction Continue
-            $failed = $true
-            continue
-        }
-
-        if ($item.PSIsContainer) {
-            if (-not $recursive) {
-                Write-Error -Message ("rm: cannot remove '{0}': Is a directory" -f $path) -ErrorAction Continue
+        # Reparse guard (B3 gates B2): on the hosts where Remove-Item -Recurse can
+        # follow a link, the tree is inspected fail-closed before the delete. A
+        # reparse point or an unreadable subtree refuses the operand; the
+        # inspection itself never descends into a reparse point.
+        if ($item.PSIsContainer -and (Test-UxReparseGuardRequired)) {
+            $tree = Test-UxTreeSafeToRemove -Item $item
+            if (-not $tree.Safe) {
+                Write-Error -Message ("rm: refusing to remove '{0}': {1}" -f $full, $tree.Reason) -ErrorAction Continue
                 $failed = $true
                 continue
             }
+        }
 
-            if ($isWindowsPowerShell51) {
-                # Walk the tree without traversing a link: check a directory for
-                # ReparsePoint before enumerating its children.
-                $hasReparsePoint = $false
-                if ([string]$item.Attributes -match 'ReparsePoint') {
-                    $hasReparsePoint = $true
-                } else {
-                    $stack = @($item)
-                    while ($stack.Count -gt 0) {
-                        $current = $stack[0]
-                        if ($stack.Count -le 1) {
-                            $stack = @()
-                        } else {
-                            $stack = @($stack[1..($stack.Count - 1)])
-                        }
-                        if ([string]$current.Attributes -match 'ReparsePoint') {
-                            $hasReparsePoint = $true
-                            break
-                        }
-                        if ($current.PSIsContainer) {
-                            $children = @()
-                            try {
-                                $children = @(Get-ChildItem -LiteralPath ([string]$current.FullName) -Force -ErrorAction SilentlyContinue)
-                            } catch {
-                                $children = @()
-                            }
-                            foreach ($child in $children) { $stack += $child }
-                        }
-                    }
-                }
-                if ($hasReparsePoint) {
-                    Write-Error -Message ("rm: refusing to remove '{0}': the tree contains a reparse point (junction or symlink), which Remove-Item -Recurse would follow on Windows PowerShell 5.1" -f $full) -ErrorAction Continue
-                    $failed = $true
-                    continue
-                }
+        if ($dryRun) {
+            "rm: would remove '{0}'" -f $full
+            continue
+        }
+
+        if ($ask) {
+            $answer = [string](Read-Host ("rm: remove '{0}'? [y/N]" -f $full))
+            if ($answer.ToLower() -notmatch '^(y|yes)$') {
+                continue
             }
         }
 
@@ -534,31 +712,115 @@ function rm {
     if ($failed) { $global:LASTEXITCODE = 1 } else { $global:LASTEXITCODE = 0 }
 }
 
+function Test-UxSameFile {
+    <#
+    .SYNOPSIS
+        True when two normalised paths name the same file (case-insensitive on Windows).
+    .DESCRIPTION
+        Path comparison for the wrappers: PowerShell resolves "./a.txt", "a.txt" and
+        "sub/../a.txt" to the same item, so a plain -eq between the operand and the
+        resolved FullName misses it. Callers pass already-normalised paths (trailing
+        separators stripped).
+    #>
+    param([string]$Left = '', [string]$Right = '')
+
+    if ($Left -eq '' -or $Right -eq '') { return $false }
+    # -eq on strings is case-insensitive, which is what Windows path comparison needs;
+    # POSIX hosts stay case-sensitive via -ceq.
+    if ($env:OS -eq 'Windows_NT') { return ($Left -eq $Right) }
+    return ($Left -ceq $Right)
+}
+
+function Test-UxItemReparsePoint {
+    # True when the item is a reparse point (junction/symlink). Prefers the
+    # LinkType/Target properties (present on PowerShell 7; the lookup returns
+    # $null on 5.1 where they do not exist) and falls back to the ReparsePoint
+    # attribute, present on both generations. Never throws.
+    param(
+        $Item = $null
+    )
+    if ($null -eq $Item) { return $false }
+    try {
+        $linkType = $Item.PSObject.Properties['LinkType']
+        if ($null -ne $linkType -and $null -ne $linkType.Value) { return $true }
+        $target = $Item.PSObject.Properties['Target']
+        if ($null -ne $target -and $null -ne $target.Value) { return $true }
+    } catch { }
+    try {
+        $attributes = $Item.Attributes
+        if ($null -ne $attributes -and ([string]$attributes) -match 'ReparsePoint') { return $true }
+    } catch { }
+    return $false
+}
+
 function mv {
     <#
     .SYNOPSIS
         Move or rename files and directories (Move-Item), with emulated -f overwrite.
     .DESCRIPTION
-        Usage: mv [-f] SOURCE... DEST. Several sources require DEST to be an existing
-        directory. Without -f an existing destination is an error, which is safer than GNU
-        mv's silent overwrite. With -f the destination is removed first, because Windows
-        PowerShell 5.1's Move-Item -Force refuses to overwrite an existing target.
+        Usage: mv [-f|-n|-i] SOURCE... DEST. Several sources require DEST to be an
+        existing directory. The destination is inspected with Get-Item (never
+        Test-Path, which reports True for a dangling link), and the replacement
+        rules follow GNU mv:
 
-        Divergence: the remove-then-move sequence is not atomic; do not build a transaction
-        on it. Cross-volume moves depend on Move-Item's own copy fallback. PowerShell does
-        not expand shell globs, so wildcard sources and destinations are literal paths.
+          * a directory over a non-empty directory is refused with
+            "cannot move '<src>' to '<dst>': Directory not empty"; nothing is
+            deleted.
+          * a directory over an EMPTY directory replaces it, with or without
+            -f, exactly like GNU: the empty directory is removed without
+            -Recurse first, and a failure of that removal aborts the source.
+            "Empty" means zero entries after -Force (hidden files count); an
+            enumeration failure counts as non-empty.
+          * a directory over a file and a file over a directory are refused.
+          * a file over a file overwrites with -f (or -i answered y): the
+            destination is re-asserted to be a file, removed, then Move-Item
+            runs, so a locked source can never delete the destination. Without
+            -f (or with -n) an existing destination file is refused, which is
+            the documented divergence from GNU mv's silent overwrite.
+          * a destination that is a reparse point is refused with
+            "mv: refusing to overwrite '<dst>': it is a reparse point" - safer
+            than GNU, which replaces the link.
+
+        -f, -n and -i: the last given flag wins. -i asks
+        "mv: overwrite '<dst>'? [y/N]"; y/yes (case-insensitive) enters the -f
+        path for that one source, anything else skips it (exit 0). In a
+        non-interactive host -i refuses with exit 1. -WhatIf prints "mv: would
+        move '<src>' to '<dst>'" and touches nothing.
+
+        Divergence: the remove-then-move sequence is not atomic; do not build a
+        transaction on it. Cross-volume moves depend on Move-Item's own copy
+        fallback. PowerShell does not expand shell globs, so wildcard sources
+        and destinations are literal paths. Any other option is rejected; an
+        option this wrapper does not implement never changes anything.
     .EXAMPLE
         mv -f /tmp/new.txt /tmp/old.txt
     #>
-    param(
-        [switch]$Force
-    )
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'mv'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $dryRun = $pre.WhatIf
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{ Force = 'f' }
-    $flags = @{}
-    foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
-    if ($Force) { $flags['f'] = $true }
-    $overwriteExisting = $flags.ContainsKey('f')
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
+        Force        = 'f'
+        Interactive  = 'i'
+        NoClobber    = 'n'
+        'no-clobber' = 'n'
+    }
+    $check = Assert-UxFlags -Argv $argv -Command 'mv' -Allowed @('f', 'n', 'i') -UsageExitCode 1 -Mutating
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
+    # Last-given wins among -f, -n, -i (measured against GNU); -WhatIf is on top.
+    $lastFlag = Get-UxLastFlag -Tokens $pre.Tokens -Names @('f', 'n', 'i') -AliasMap @{ force = 'f'; 'no-clobber' = 'n'; interactive = 'i' }
+    $forceMode = ($lastFlag -eq 'f')
+    $ask = ($lastFlag -eq 'i')
+    $noClobber = ($lastFlag -eq 'n')
 
     $positional = @($argv.Positional)
     if ($positional.Count -lt 2) {
@@ -567,6 +829,12 @@ function mv {
         } else {
             Write-Error -Message 'mv: missing file operand' -ErrorAction Continue
         }
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    if ($ask -and -not $dryRun -and -not (Test-UxInteractive)) {
+        Write-Error -Message 'mv: -i needs an interactive host; nothing was moved' -ErrorAction Continue
         $global:LASTEXITCODE = 1
         return
     }
@@ -585,13 +853,18 @@ function mv {
 
     $multiple = ($sources.Count -gt 1)
 
-    if ($multiple -and -not (Test-Path -LiteralPath $target -PathType Container)) {
+    # Get-Item, never Test-Path: Test-Path reports True for a dangling link.
+    $targetItem = $null
+    $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    $targetIsDirectory = $false
+    if ($null -ne $targetItem) { $targetIsDirectory = $targetItem.PSIsContainer }
+
+    if ($multiple -and -not $targetIsDirectory) {
         Write-Error -Message ("mv: target '{0}' is not a directory" -f $target) -ErrorAction Continue
         $global:LASTEXITCODE = 1
         return
     }
 
-    $targetIsDirectory = Test-Path -LiteralPath $target -PathType Container
     $failed = $false
 
     foreach ($sourceValue in $sources) {
@@ -619,27 +892,130 @@ function mv {
 
         $normalizedSource = ([string]$sourceItem.FullName) -replace '[\\/]+$', ''
         $normalizedDestination = $destination -replace '[\\/]+$', ''
-        if ($normalizedSource -eq $normalizedDestination) {
+        if (Test-UxSameFile -Left $normalizedSource -Right $normalizedDestination) {
             Write-Error -Message ("mv: '{0}' and '{1}' are the same file" -f $source, $destination) -ErrorAction Continue
             $failed = $true
             continue
         }
 
-        if (Test-Path -LiteralPath $destination) {
-            $destinationItem = $null
-            try { $destinationItem = Get-Item -LiteralPath $destination -Force -ErrorAction Stop } catch { $destinationItem = $null }
-            if ($null -ne $destinationItem -and (([string]$destinationItem.FullName) -replace '[\\/]+$', '') -eq $normalizedSource) {
+        $removeEmptyDestination = $false
+        $overwriteDestination = $false
+        $destinationItem = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+        if ($null -ne $destinationItem) {
+            # The textual comparison above cannot see "a.txt" and "./a.txt" as the
+            # same file, so the resolved path is the authoritative check. Without it
+            # `mv -f a.txt .` removed the source and then failed to move it: data loss.
+            $resolvedDestination = ([string]$destinationItem.FullName) -replace '[\\/]+$', ''
+            if (Test-UxSameFile -Left $normalizedSource -Right $resolvedDestination) {
                 Write-Error -Message ("mv: '{0}' and '{1}' are the same file" -f $source, $destination) -ErrorAction Continue
                 $failed = $true
                 continue
             }
-            if (-not $overwriteExisting) {
-                Write-Error -Message ("mv: cannot move '{0}' to '{1}': destination exists (use -f to overwrite)" -f $source, $destination) -ErrorAction Continue
+
+            # -n (no-clobber) never replaces anything, including an empty directory.
+            if ($noClobber) {
+                Write-Error -Message ("mv: cannot move '{0}' to '{1}': destination exists (no-clobber)" -f $source, $destination) -ErrorAction Continue
+                $failed = $true
+                continue
+            }
+
+            # A reparse point as the destination is refused outright: a
+            # junction/symlink must never be overwritten by a delete-and-move.
+            if (Test-UxItemReparsePoint -Item $destinationItem) {
+                Write-Error -Message ("mv: refusing to overwrite '{0}': it is a reparse point" -f $destination) -ErrorAction Continue
+                $failed = $true
+                continue
+            }
+
+            $sourceIsDir = $sourceItem.PSIsContainer
+            $destinationIsDir = $destinationItem.PSIsContainer
+
+            if ($sourceIsDir -and $destinationIsDir) {
+                # "empty" means zero entries after -Force (hidden files count);
+                # an enumeration failure counts as NON-empty, so a permission
+                # problem can never license a delete.
+                $entries = @()
+                $enumerated = $true
+                try {
+                    $entries = @(Get-ChildItem -LiteralPath ([string]$destinationItem.FullName) -Force -ErrorAction Stop)
+                } catch {
+                    $enumerated = $false
+                }
+                if (-not $enumerated -or $entries.Count -gt 0) {
+                    Write-Error -Message ("mv: cannot move '{0}' to '{1}': Directory not empty" -f $source, $destination) -ErrorAction Continue
+                    $failed = $true
+                    continue
+                }
+                # Empty directory: replace it, with or without -f (GNU parity).
+                $removeEmptyDestination = $true
+            }
+            elseif ($sourceIsDir -and -not $destinationIsDir) {
+                Write-Error -Message ("mv: cannot overwrite non-directory '{0}' with directory '{1}'" -f $destination, $source) -ErrorAction Continue
+                $failed = $true
+                continue
+            }
+            elseif ($destinationIsDir) {
+                Write-Error -Message ("mv: cannot overwrite directory '{0}' with non-directory" -f $destination) -ErrorAction Continue
+                $failed = $true
+                continue
+            }
+            else {
+                # File over file.
+                if ($forceMode) {
+                    $overwriteDestination = $true
+                }
+                elseif ($ask) {
+                    if (-not $dryRun) {
+                        # GNU -i is force-with-prompt, not force-suppressed:
+                        # an answer other than y/yes skips this source with
+                        # exit 0.
+                        $answer = [string](Read-Host ("mv: overwrite '{0}'? [y/N]" -f $destination))
+                        if ($answer.ToLower() -notmatch '^(y|yes)$') {
+                            continue
+                        }
+                    }
+                    # -WhatIf is on top: no prompt, and the simulated answer
+                    # is yes, so the dry run reports the overwrite.
+                    $overwriteDestination = $true
+                }
+                else {
+                    Write-Error -Message ("mv: cannot move '{0}' to '{1}': destination exists (use -f to overwrite)" -f $source, $destination) -ErrorAction Continue
+                    $failed = $true
+                    continue
+                }
+            }
+        }
+
+        if ($dryRun) {
+            "mv: would move '{0}' to '{1}'" -f $source, $destination
+            continue
+        }
+
+        if ($removeEmptyDestination) {
+            # Without -Recurse on purpose; a failure (a file appeared, a lock)
+            # aborts this source instead of falling through to Move-Item over
+            # a directory that still exists.
+            try {
+                Remove-Item -LiteralPath ([string]$destinationItem.FullName) -Force -Confirm:$false -ErrorAction Stop
+            } catch {
+                Write-Error -Message ("mv: cannot overwrite '{0}': {1}" -f $destination, $_.Exception.Message) -ErrorAction Continue
+                $failed = $true
+                continue
+            }
+        }
+
+        if ($overwriteDestination) {
+            # Re-assert it is still a file, then remove deterministically first;
+            # no error-string sniffing, so a locked source or a copy failure
+            # can never delete the destination.
+            $fresh = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+            if ($null -ne $fresh -and $fresh.PSIsContainer) {
+                Write-Error -Message ("mv: cannot overwrite directory '{0}' with non-directory" -f $destination) -ErrorAction Continue
                 $failed = $true
                 continue
             }
             try {
-                Remove-Item -LiteralPath $destination -Recurse -Force -Confirm:$false -ErrorAction Stop
+                Remove-Item -LiteralPath $destination -Force -Confirm:$false -ErrorAction Stop
             } catch {
                 Write-Error -Message ("mv: cannot overwrite '{0}': {1}" -f $destination, $_.Exception.Message) -ErrorAction Continue
                 $failed = $true
@@ -679,6 +1055,11 @@ function grep {
         PowerShell does not expand shell globs, so path operands are literal. With no path
         and no pipeline input grep reports no match (exit 1) instead of blocking on the
         console.
+
+        -r keeps returning the reachable files when a subtree cannot be read, but every
+        enumeration error is written out and the exit code becomes 2: an unreadable
+        subtree is reported instead of vanishing. Any other option is rejected; an option
+        this wrapper does not implement never changes anything.
     .EXAMPLE
         grep -n beta /tmp/a.txt
     .EXAMPLE
@@ -691,7 +1072,19 @@ function grep {
         [switch]$IgnoreCase
     )
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'grep'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'grep: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 2
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
         Recursive        = 'r'
         Recurse          = 'r'
         IgnoreCase       = 'i'
@@ -705,6 +1098,13 @@ function grep {
         Extended         = 'E'
         ExtendedRegexp   = 'E'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'grep' -Allowed @('r', 'i', 'v', 'n', 'l', 'c', 'q', 'F', 'E') -UsageExitCode 2
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     if ($Recurse) { $flags['r'] = $true }
@@ -769,11 +1169,15 @@ function grep {
                 $hadError = $true
                 continue
             }
-            $children = @()
-            try {
-                $children = @(Get-ChildItem -LiteralPath ([string]$item.FullName) -Recurse -File -ErrorAction SilentlyContinue)
-            } catch {
-                $children = @()
+            # Fail-closed enumeration (same class as F03): SilentlyContinue stays,
+            # so the reachable files still come back, but every enumeration error
+            # is collected and written out, and the exit code becomes 2 instead
+            # of an unreadable subtree silently vanishing.
+            $uxGrepEnumErrors = @()
+            $children = @(Get-ChildItem -LiteralPath ([string]$item.FullName) -Recurse -File -ErrorVariable uxGrepEnumErrors -ErrorAction SilentlyContinue)
+            foreach ($enumError in @($uxGrepEnumErrors)) {
+                Write-Error -Message ("grep: {0}" -f [string]$enumError) -ErrorAction Continue
+                $hadError = $true
             }
             foreach ($child in $children) { $files += $child }
         } else {
@@ -887,22 +1291,43 @@ function find {
         path separator or a character class are filtered with Where-Object only. -Include is
         never used: -Include without -Recurse silently returns nothing.
 
-        Errors are suppressed during enumeration; a missing starting path is reported.
+        A missing starting path is reported, and enumeration errors are written out with
+        exit code 2: an unreadable subtree is reported instead of vanishing.
         $LASTEXITCODE is set explicitly: 0 = found, 1 = nothing found, 2 = error.
 
         Divergence: the starting path itself is not printed (GNU find prints it), the name
         match is case-insensitive on every platform (PowerShell -like semantics), -name only
         matches the base name, and starting paths are literal (PowerShell does not expand
-        shell globs; -name is the pattern mechanism).
+        shell globs; -name is the pattern mechanism). Any other option is rejected; an
+        option this wrapper does not implement never changes anything.
     .EXAMPLE
         find /tmp -name "*.txt"
     .EXAMPLE
         find . -type d
     #>
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @('name', 'type') -AliasMap @{
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'find'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'find: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @('name', 'type') -AliasMap @{
         Name = 'name'
         Type = 'type'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'find' -Allowed @() -ValueAllowed @('name', 'type') -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $values = @{}
     foreach ($key in $argv.Values.Keys) { $values[[string]$key] = [string]$argv.Values[$key] }
 
@@ -935,16 +1360,25 @@ function find {
             continue
         }
 
+        $uxFindEnumErrors = @()
         $getChildItem = @{
-            LiteralPath = $path
-            Recurse     = $true
-            Force       = $true
-            ErrorAction = 'SilentlyContinue'
+            LiteralPath   = $path
+            Recurse       = $true
+            Force         = $true
+            ErrorAction   = 'SilentlyContinue'
+            ErrorVariable = 'uxFindEnumErrors'
         }
         if ($null -ne $filterPattern) { $getChildItem['Filter'] = $filterPattern }
 
-        $items = @()
-        try { $items = @(Get-ChildItem @getChildItem) } catch { $items = @() }
+        $items = @(Get-ChildItem @getChildItem)
+
+        # Fail-closed enumeration (same class as F03): each collected error is
+        # written out and the exit code becomes 2 instead of an unreadable
+        # subtree silently vanishing.
+        foreach ($enumError in @($uxFindEnumErrors)) {
+            Write-Error -Message ("find: {0}" -f [string]$enumError) -ErrorAction Continue
+            $hadError = $true
+        }
 
         # -Filter is only a fast pre-filter (it can over-match 8.3 short names and it is
         # ignored when the starting path is itself a file), so the exact name check runs
@@ -986,17 +1420,31 @@ function head {
         Divergence: negative counts (GNU's "all but the last N") are not implemented;
         PowerShell does not expand shell globs, so path operands are literal; and with no
         operands and no pipeline input head returns immediately (it does not block on the
-        console).
+        console). Any other option is rejected; an option this wrapper does not
+        implement never changes anything.
     .EXAMPLE
         head -n 20 /tmp/app.log
     .EXAMPLE
         Get-Content /tmp/app.log | head -5
     #>
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'head'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'head: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
     # Normalise GNU's attached count form (-n5) into "-n 5": the shared tokenizer
     # treats a value flag inside a cluster as consuming the next token, which would
-    # otherwise swallow the filename.
+    # otherwise swallow the filename. Runs on $pre.Tokens: the -WhatIf token was
+    # already removed by the pre-pass.
     $tokenList = @()
-    foreach ($rawToken in $args) {
+    foreach ($rawToken in $pre.Tokens) {
         $tokenText = [string]$rawToken
         if ($tokenText -match '^-n-?[0-9]+$') {
             $tokenList += '-n'
@@ -1010,6 +1458,13 @@ function head {
         Count = 'n'
         Lines = 'n'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'head' -Allowed @() -ValueAllowed @('n') -UsageExitCode 1 -AllowNumericFlags
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     $values = @{}
@@ -1109,7 +1564,8 @@ function tail {
         Divergence: -f supports exactly one file; -F (reopen on rotation) is not implemented;
         PowerShell does not expand shell globs, so path operands are literal; and with no
         operands and no pipeline input tail returns immediately (it does not block on the
-        console).
+        console). Any other option is rejected; an option this wrapper does not
+        implement never changes anything.
     .EXAMPLE
         tail -n 50 /tmp/app.log
     .EXAMPLE
@@ -1119,9 +1575,21 @@ function tail {
         [switch]$Follow
     )
 
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'tail'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'tail: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
     # Normalise GNU's attached count form (-n5) into "-n 5" (see head).
     $tokenList = @()
-    foreach ($rawToken in $args) {
+    foreach ($rawToken in $pre.Tokens) {
         $tokenText = [string]$rawToken
         if ($tokenText -match '^-n-?[0-9]+$') {
             $tokenList += '-n'
@@ -1136,6 +1604,13 @@ function tail {
         Lines  = 'n'
         Follow = 'f'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'tail' -Allowed @('f') -ValueAllowed @('n') -UsageExitCode 1 -AllowNumericFlags
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     $values = @{}
@@ -1254,7 +1729,8 @@ function wc {
         final line without a newline still counts once (GNU wc -l counts newline characters).
         PowerShell does not expand shell globs, so wildcard paths are literal. With no
         operands and no pipeline input wc prints zeros because it cannot read an unbuffered
-        console.
+        console. Any other option is rejected; an option this wrapper does not
+        implement never changes anything.
     .EXAMPLE
         wc -l /tmp/a.txt
     .EXAMPLE
@@ -1265,13 +1741,32 @@ function wc {
         [switch]$Words
     )
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @() -AliasMap @{
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'wc'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'wc: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @() -AliasMap @{
         Lines      = 'l'
         Words      = 'w'
         Bytes      = 'c'
         Characters = 'c'
         Chars      = 'c'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'wc' -Allowed @('l', 'w', 'c') -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     if ($Lines) { $flags['l'] = $true }
@@ -1375,18 +1870,38 @@ function which {
     .DESCRIPTION
         Resolution order is alias, function, filter, cmdlet, external script, script, then
         application - the same precedence PowerShell uses. An application prints its full
-        path; a function prints its definition; an alias prints its target. A flag token
-        such as -a is ignored and only the first match is printed (GNU -a is not
-        implemented).
+        path; a function prints its definition; an alias prints its target. Only the first
+        match per name is printed (GNU -a is not implemented); a flag token such as -a is
+        now an error instead of being silently ignored.
 
         $LASTEXITCODE is 0 when every name resolved and 1 when at least one did not.
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         which Get-ChildItem
     .EXAMPLE
         which ls
     #>
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'which'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'which: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $check = Assert-UxRawFlags -Tokens $pre.Tokens -Command 'which' -Allowed @() -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $names = @()
-    foreach ($token in @($args)) {
+    foreach ($token in @($pre.Tokens)) {
         $text = [string]$token
         if ($text.Length -gt 1 -and $text.StartsWith('-')) { continue }
         $names += $text
@@ -1462,15 +1977,35 @@ function env {
         With no arguments every variable is printed, sorted by name for deterministic
         output. One or more NAME filters accept PowerShell wildcards and are matched
         case-insensitively against the variable name (Windows environment variables are
-        case-insensitive). Tokens beginning with "-" are ignored (Unix flags are not
-        implemented).
+        case-insensitive). Unix flags are not implemented and a flag token is an error
+        instead of being ignored. A lone "-" and the "--" terminator are accepted.
+        Any other option is rejected; an option this wrapper does not implement never
+        changes anything.
     .EXAMPLE
         env
     .EXAMPLE
         env UX_*
     #>
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'env'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'env: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $check = Assert-UxRawFlags -Tokens $pre.Tokens -Command 'env' -Allowed @() -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $filters = @()
-    foreach ($token in @($args)) {
+    foreach ($token in @($pre.Tokens)) {
         $text = [string]$token
         if ($text.Length -gt 1 -and $text.StartsWith('-')) { continue }
         $filters += $text
@@ -1505,14 +2040,33 @@ function export {
         Each argument is split at the first "="; everything after it is the value, so
         "export PATH=C:\x;y" keeps the semicolon. A bare NAME without "=" is a no-op, as
         documented in README.md (this is not a bash variable-export). Several NAME=VALUE
-        pairs may be given at once.
+        pairs may be given at once. Any other option is rejected; an option this
+        wrapper does not implement never changes anything.
     .EXAMPLE
         export UX_THEME=classic
     .EXAMPLE
         export FOO=1 BAR=2
     #>
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'export'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'export: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $check = Assert-UxRawFlags -Tokens $pre.Tokens -Command 'export' -Allowed @() -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $failed = $false
-    foreach ($token in @($args)) {
+    foreach ($token in @($pre.Tokens)) {
         $text = [string]$token
         if ($text.Length -gt 1 -and $text.StartsWith('-')) { continue }
         $equalsAt = $text.IndexOf('=')
@@ -1543,11 +2097,30 @@ function unset {
         Remove environment variables (Remove-Item Env:).
     .DESCRIPTION
         One or more names may be given. Removing a variable that does not exist is silent,
-        like Unix unset.
+        like Unix unset. Any other option is rejected; an option this wrapper does not
+        implement never changes anything.
     .EXAMPLE
         unset UX_THEME UX_DEBUG
     #>
-    foreach ($token in @($args)) {
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'unset'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'unset: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $check = Assert-UxRawFlags -Tokens $pre.Tokens -Command 'unset' -Allowed @() -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
+    foreach ($token in @($pre.Tokens)) {
         $name = [string]$token
         if ($name -eq '') { continue }
         if ($name.Length -gt 1 -and $name.StartsWith('-')) { continue }
@@ -1561,19 +2134,46 @@ function kill {
     .SYNOPSIS
         Terminate processes by PID (Stop-Process); -9 and -15 are accepted.
     .DESCRIPTION
-        Signal numbers such as -9, -15 and -SIGKILL are accepted and ignored: Windows has no
-        SIGTERM/SIGKILL distinction here, every signal maps to Stop-Process. A missing PID
-        produces a Unix-style "No such process" error and $LASTEXITCODE = 1.
+        Signal numbers such as -9, -15 and the signal names -HUP -INT -QUIT -ILL -TRAP
+        -ABRT -FPE -KILL -USR1 -SEGV -USR2 -PIPE -ALRM -TERM -CHLD -CONT -STOP -TSTP
+        -TTIN -TTOU (with an optional SIG prefix) are accepted and ignored: Windows has
+        no SIGTERM/SIGKILL distinction here, every signal maps to Stop-Process. A
+        missing PID produces a Unix-style "No such process" error and $LASTEXITCODE = 1.
 
         Divergence: job control (kill %1), process groups and negative PIDs are not
-        supported.
+        supported. Any other option is rejected; an option this wrapper does not
+        implement never changes anything.
     .EXAMPLE
         kill -9 12345
     #>
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'kill'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'kill: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    $check = Assert-UxRawFlags -Tokens $pre.Tokens -Command 'kill' -Allowed @(
+        'HUP', 'INT', 'QUIT', 'ILL', 'TRAP', 'ABRT', 'FPE', 'KILL', 'USR1', 'SEGV',
+        'USR2', 'PIPE', 'ALRM', 'TERM', 'CHLD', 'CONT', 'STOP', 'TSTP', 'TTIN', 'TTOU',
+        'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGFPE', 'SIGKILL',
+        'SIGUSR1', 'SIGSEGV', 'SIGUSR2', 'SIGPIPE', 'SIGALRM', 'SIGTERM', 'SIGCHLD',
+        'SIGCONT', 'SIGSTOP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU'
+    ) -AllowNumericFlags -UsageExitCode 1
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $targets = @()
     $failed = $false
 
-    foreach ($token in @($args)) {
+    foreach ($token in @($pre.Tokens)) {
         $text = [string]$token
         if ($text.Length -gt 1 -and $text.StartsWith('-')) {
             # Signal number or signal name; accepted and ignored.
@@ -1632,7 +2232,8 @@ function unzip {
         Expand-Archive cannot filter entries; the whole archive is always extracted, and a
         successful extraction is silent (no per-file listing). Expand-Archive also cannot
         extract into an existing destination whose name contains [ or ]; that is reported
-        instead of silently extracting somewhere else.
+        instead of silently extracting somewhere else. Any other option is rejected; an
+        option this wrapper does not implement never changes anything.
     .EXAMPLE
         unzip -d /tmp/out /tmp/archive.zip
     .EXAMPLE
@@ -1642,11 +2243,30 @@ function unzip {
         [switch]$Overwrite
     )
 
-    $argv = ConvertFrom-UxArgv -Tokens $args -ValueFlags @('d') -AliasMap @{
+    $pre = Split-UxPowerShellStyleFlags -Tokens $args -Command 'unzip'
+    if ($pre.Rejected -ne '') {
+        Write-Error -Message $pre.Message -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+    if ($pre.WhatIf -or $pre.WhatIfExplicit) {
+        Write-Error -Message 'unzip: -WhatIf is not implemented for this command' -ErrorAction Continue
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $argv = ConvertFrom-UxArgv -Tokens $pre.Tokens -ValueFlags @('d') -AliasMap @{
         Directory   = 'd'
         Destination = 'd'
         Overwrite   = 'o'
     }
+    $check = Assert-UxFlags -Argv $argv -Command 'unzip' -Allowed @('o') -ValueAllowed @('d') -UsageExitCode 1 -Mutating
+    if (-not $check.Ok) {
+        Write-Error -Message $check.Message -ErrorAction Continue
+        $global:LASTEXITCODE = $check.ExitCode
+        return
+    }
+
     $flags = @{}
     foreach ($key in $argv.Flags.Keys) { $flags[[string]$key] = $true }
     $values = @{}

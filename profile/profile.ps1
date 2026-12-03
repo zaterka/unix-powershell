@@ -8,6 +8,7 @@
 #   2. Initialize-UxConfig               - reads <install>\config.json (strict JSON)
 #   3. Initialize-UxCaps                 - capability probe (Vt/Color/Git/...)
 #   4. Remove-UxShadowedCommands         - snapshot + remove shadowing Alias/Function entries
+#   2b. activation gate                 - which wrappers replace a stock command (opt-in)
 #   5. dot-source lib/05-args.ps1        - ConvertFrom-UxArgv
 #   6. dot-source lib/10-git.ps1         - repo discovery
 #   7. dot-source lib/20-prompt.ps1      - prompt + themes
@@ -101,7 +102,28 @@ try {
         try { $null = Initialize-UxCaps } catch {
             Write-Host ('{0} capability probe failed: {1}' -f $uxErrorPrefix, $_.Exception.Message)
         }
-        try { Remove-UxShadowedCommands } catch {
+        # ---- 2b. activation gate: which wrappers take effect in this session ----
+        # Decided BEFORE any alias is removed. With no opt-in the profile must not touch a
+        # single stock alias: removing the curl/wget/type aliases or the built-in mkdir
+        # function is exactly the stock-behaviour change the gate exists to prevent
+        # (PLAN-HARDENING.md section 20). $null in $global:Ux means "not computed yet".
+        $uxActiveNames = @()
+        $uxUnshadowNames = @()
+        try {
+            $uxActiveNames = @(Get-UxActiveWrapperNames)
+            $uxUnshadowNames = @(Get-UxUnshadowNames)
+            $uxGateState = Get-Variable -Name 'Ux' -Scope Global -ErrorAction SilentlyContinue
+            if ($null -ne $uxGateState -and $uxGateState.Value -is [hashtable]) {
+                $uxGateState.Value['ActiveWrappers'] = $uxActiveNames
+            }
+        } catch {
+            # Fail safe: nothing active means nothing is replaced, i.e. stock PowerShell.
+            $uxActiveNames = @()
+            $uxUnshadowNames = @()
+        }
+        $uxReplaceNames = @($uxActiveNames) + @($uxUnshadowNames)
+
+        try { Remove-UxShadowedCommands -ActiveNames $uxReplaceNames } catch {
             Write-Host ('{0} alias snapshot failed: {1}' -f $uxErrorPrefix, $_.Exception.Message)
         }
     }
@@ -160,6 +182,13 @@ try {
     $uxLibNames = @('05-args.ps1', '10-git.ps1', '20-prompt.ps1', '30-unix.ps1', '40-commands.ps1')
     foreach ($uxLibName in $uxLibNames) {
         try {
+            # Without the core there is no activation gate, and loading the wrappers
+            # would shadow every stock command (alias removal never runs either), i.e.
+            # exactly the inversion of the native-wins default. Skip them instead.
+            if ($uxLibName -eq '30-unix.ps1' -and -not $uxCoreLoaded) {
+                Write-Host ('{0} skipped {1}: lib/00-core.ps1 did not load, so the activation gate cannot run' -f $uxErrorPrefix, $uxLibName)
+                continue
+            }
             if ($uxLibDir -eq '') {
                 Write-Host ('{0} failed to load {1}: install directory not found' -f $uxErrorPrefix, $uxLibName)
                 continue
@@ -176,34 +205,54 @@ try {
         }
     }
 
-    # ---- 9b. remove the shadowing entries at THIS scope ----
+    # ---- 9b. apply the activation gate at THIS scope ----
     # Why here and not earlier: removing an AllScope alias (cd, md, del, dir, echo, where, ...)
     # from inside a function only hides the local copy, so the removal must run as top-level
-    # code of the dot-sourced profile. It also must run only for wrappers that actually
-    # LOADED - if 30-unix.ps1 is missing, deleting the cd alias would leave the session with
-    # no cd at all, which is worse than leaving the original alias in place.
-    # ShadowExtra aliases (curl/wget/type) are removed unconditionally: they point at
-    # Invoke-WebRequest and are not wrappers this profile replaces.
+    # code of the dot-sourced profile. Step 2b already decided which names this session
+    # replaces and Remove-UxShadowedCommands already dropped exactly those aliases; the work
+    # left is to remove the wrappers that were NOT opted in, so their stock command resolves
+    # again instead of being shadowed by one of our plain functions.
+    $uxGatedNames = @()
     if ($uxCoreLoaded) {
-        $uxRemoveNames = @()
-        $uxExtraNames = @()
         try {
             $uxRemState = Get-Variable -Name 'Ux' -Scope Global -ErrorAction SilentlyContinue
             if ($null -ne $uxRemState -and $uxRemState.Value -is [hashtable]) {
-                if ($uxRemState.Value.ContainsKey('WrapperNames')) { $uxRemoveNames = @($uxRemState.Value['WrapperNames']) }
-                if ($uxRemState.Value.ContainsKey('ShadowExtra')) { $uxExtraNames = @($uxRemState.Value['ShadowExtra']) }
+                if ($uxRemState.Value.ContainsKey('GatedWrappers')) { $uxGatedNames = @($uxRemState.Value['GatedWrappers']) }
             }
         } catch { }
 
-        foreach ($uxRemName in $uxRemoveNames) {
+        # 9b-1. gated and not opted in: drop OUR function, leave the stock command alone.
+        # Ownership test, same rule as step 4b: a function defined by a dot-sourced file
+        # records that file, so anything outside the install root belongs to the user (or to
+        # another profile) and must survive. Without it, a lib that failed to load would turn
+        # the gate into a deleter of someone else's function.
+        foreach ($uxGatedName in $uxGatedNames) {
             try {
-                # Only drop the original when our replacement is actually in place.
+                if ($uxActiveNames -contains $uxGatedName) { continue }
+                if (-not (Test-Path -LiteralPath ('Function:' + $uxGatedName))) { continue }
+                $uxGateItem = Get-Item -LiteralPath ('Function:' + $uxGatedName) -ErrorAction SilentlyContinue
+                if ($null -eq $uxGateItem) { continue }
+                $uxGateFile = ''
+                try { if ($uxGateItem.ScriptBlock.File) { $uxGateFile = [string]$uxGateItem.ScriptBlock.File } } catch { }
+                if ($uxGateFile -eq '' -or $uxRoot -eq '') { continue }
+                # A sibling directory whose name merely starts with the install path
+                # (e.g. ~/.unix-powershell-old) is not ours.
+                $uxGateRootPrefix = $uxRoot
+                if (-not $uxGateRootPrefix.EndsWith([string][char]92) -and -not $uxGateRootPrefix.EndsWith('/')) {
+                    $uxGateRootPrefix = $uxGateRootPrefix + [string][char]47
+                }
+                if (-not $uxGateFile.StartsWith($uxGateRootPrefix, 'OrdinalIgnoreCase') -and
+                    -not $uxGateFile.StartsWith(($uxRoot + [string][char]92), 'OrdinalIgnoreCase')) { continue }
+                Remove-Item -LiteralPath ('Function:' + $uxGatedName) -Force -ErrorAction SilentlyContinue
+            } catch { }
+        }
+
+        # 9b-2. opted in: drop the stock alias, but only when our replacement is in place.
+        foreach ($uxRemName in @($uxActiveNames)) {
+            try {
                 if (-not (Test-Path -LiteralPath ('Function:' + $uxRemName))) { continue }
                 Remove-Item -LiteralPath ('Alias:' + $uxRemName) -Force -ErrorAction SilentlyContinue
             } catch { }
-        }
-        foreach ($uxExtraName in $uxExtraNames) {
-            try { Remove-Item -LiteralPath ('Alias:' + $uxExtraName) -Force -ErrorAction SilentlyContinue } catch { }
         }
     }
 
@@ -238,7 +287,25 @@ try {
     }
 
     if ($uxShowBanner) {
-        Write-Host ('unix-powershell {0} loaded in {1}ms - type ''ux help''' -f $uxVersion, $uxElapsedMs)
+        $uxBannerText = ('unix-powershell {0} loaded in {1}ms - type ''ux help''' -f $uxVersion, $uxElapsedMs)
+        # Only mention activation when something is gated off: a default session should feel
+        # like stock PowerShell, not like a feature that is missing.
+        $uxGatedOff = 0
+        $uxTotalWrappers = 0
+        try {
+            if ($null -ne $uxState -and $uxState.Value -is [hashtable]) {
+                if ($uxState.Value.ContainsKey('WrapperNames')) { $uxTotalWrappers = @($uxState.Value['WrapperNames']).Count }
+            }
+            foreach ($uxGatedName in @($uxGatedNames)) {
+                if (@($uxActiveNames) -notcontains $uxGatedName) { $uxGatedOff = $uxGatedOff + 1 }
+            }
+        } catch {
+            $uxGatedOff = 0
+        }
+        if ($uxGatedOff -gt 0 -and $uxTotalWrappers -gt 0) {
+            $uxBannerText = $uxBannerText + (' - {0}/{1} wrappers active, ''ux activation''' -f @($uxActiveNames).Count, $uxTotalWrappers)
+        }
+        Write-Host $uxBannerText
     }
 
     $uxLoadedFlag = $true
@@ -256,4 +323,6 @@ Remove-Variable -Name 'uxScriptStart', 'uxErrorPrefix', 'uxLoadedFlag', 'uxExist
     'uxLibNames', 'uxLibName', 'uxLibPath', 'uxElapsedMs', 'uxSpan', 'uxVersion', 'uxShowBanner',
     'uxGetConfig', 'uxInteractive', 'uxBannerEnabled', 'uxHomeBase', 'uxUserFunctionNames', 'uxSnapState',
     'uxSnap', 'uxFnName', 'uxFnItem', 'uxAlready', 'uxExisting', 'uxRemoveNames', 'uxExtraNames',
-    'uxRemState', 'uxRemName', 'uxExtraName', 'uxFnFile' -ErrorAction SilentlyContinue
+    'uxRemState', 'uxRemName', 'uxExtraName', 'uxFnFile', 'uxActiveNames', 'uxUnshadowNames',
+    'uxGateState', 'uxReplaceNames', 'uxGatedNames', 'uxGatedName', 'uxGateItem', 'uxGateFile',
+    'uxGatedOff', 'uxTotalWrappers', 'uxBannerText', 'uxGateRootPrefix' -ErrorAction SilentlyContinue

@@ -3,18 +3,18 @@
   "files": [
     {
       "path": "profile/profile.ps1",
-      "sha256": "984843b60e2a8d43fe2a01345054c0a778469e8eeb8c994e5278b8a67e2b3b6a",
-      "bytes": 12692
+      "sha256": "7e1ba7ae3497cb983913bb18f56baa9c4afdb1db36d734d8ab745befd777cbf2",
+      "bytes": 16986
     },
     {
       "path": "lib/00-core.ps1",
-      "sha256": "03393b807c7139b6a12c15fceac6a5e93d33bc1d0b0a2b393cfdd93a1e796f4e",
-      "bytes": 29938
+      "sha256": "f0c48a7fd6ca7c6af8fe0d84c1dcb8ad49b4799d2c6a4a9f26b505d1f42ce077",
+      "bytes": 44701
     },
     {
       "path": "lib/05-args.ps1",
-      "sha256": "dcff16cf798328d8661e7f1cab0f624089099a47e853d24fd565e96ce2de5756",
-      "bytes": 9200
+      "sha256": "3398c0895b92c01a33d55ecc4faa50414df2df6e2ad44c7f891321649005948a",
+      "bytes": 25363
     },
     {
       "path": "lib/10-git.ps1",
@@ -28,13 +28,13 @@
     },
     {
       "path": "lib/30-unix.ps1",
-      "sha256": "f0e4260f97f9af0d3934a843859aa38e27efd5338bab8272a04f41482e5e9db7",
-      "bytes": 63572
+      "sha256": "2c12747d2bc537a06d9893c4d7d0d0f65d1c0ce7990edc85ad4cd653c8f38045",
+      "bytes": 90742
     },
     {
       "path": "lib/40-commands.ps1",
-      "sha256": "0bb4c2d8944710403c32ae162b27a4b3254b21e96ee9a13d3c4a420af28e8c4e",
-      "bytes": 112184
+      "sha256": "908b83297a44dfa484fb14a35fcba692b984433b735cbbafc078af9fdc63e984",
+      "bytes": 132972
     },
     {
       "path": "ux.ps1",

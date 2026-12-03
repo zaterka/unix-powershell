@@ -1,7 +1,9 @@
 #Requires -Version 5.1
 <#
     Core behaviour: lib/00-core.ps1 (config, capability probe, shadowed commands) and
-    lib/05-args.ps1 (ConvertFrom-UxArgv).
+    lib/05-args.ps1 (ConvertFrom-UxArgv, plus the strict-flag helpers of
+    PLAN-HARDENING.md section 5: Split-UxPowerShellStyleFlags, Assert-UxFlags,
+    Get-UxLastFlag, Assert-UxRawFlags).
 
     Every test here corresponds to a documented claim in PLAN.md 5.1 and 6, i.e. one of
     the ways this profile can silently misbehave on a locked-down machine:
@@ -43,7 +45,7 @@ BeforeAll {
     # Captured once, restored after every test, so one test can never leak UX_DISABLE
     # or a modified PATH into another file's session.
     $script:EnvNames = @(
-        'UX_INSTALL_DIR', 'UX_DISABLE', 'UX_QUIET', 'UX_NO_COLOR', 'UX_DEBUG',
+        'UX_INSTALL_DIR', 'UX_DISABLE', 'UX_QUIET', 'UX_NO_COLOR', 'UX_DEBUG', 'UX_SHADOW',
         'NO_COLOR', 'WT_SESSION', 'TERM_PROGRAM', 'ConEmuANSI', 'OS'
     )
     $script:EnvBaseline = @{}
@@ -146,13 +148,53 @@ if ($null -ne $state) {
         if ($state.Value.ContainsKey('Caps') -and $state.Value['Caps'] -is [hashtable]) { $hasCaps = $true }
     }
 }
+$wrapperNames = @('ls', 'll', 'la', 'cd', 'touch', 'mkdir', 'rm', 'mv', 'grep', 'find',
+    'head', 'tail', 'wc', 'which', 'env', 'export', 'unset', 'kill', 'unzip')
+$functionNames = @()
+foreach ($wrapperName in $wrapperNames) {
+    $found = Get-Command -Name $wrapperName -ErrorAction SilentlyContinue
+    if ($null -ne $found -and [string]$found.CommandType -eq 'Function') { $functionNames += $wrapperName }
+}
+$activeNames = $null
+$gatedNames = @()
+if ($null -ne $state -and $state.Value -is [hashtable]) {
+    if ($state.Value.ContainsKey('ActiveWrappers')) { $activeRaw = $state.Value['ActiveWrappers']; if ($null -ne $activeRaw) { $activeNames = @($activeRaw) } }
+    if ($state.Value.ContainsKey('GatedWrappers')) { $gatedNames = @($state.Value['GatedWrappers']) }
+}
+$typeAlias = $null -ne (Get-Alias -Name type -ErrorAction SilentlyContinue)
+$rmFunction = $null -ne (Get-Command -Name 'rm' -CommandType Function -ErrorAction SilentlyContinue)
+# Does the stock type command still WORK (an alias that exists but a wrapper that
+# shadows it would print nothing useful)? This is the assertion that would have caught
+# the alias being deleted and the wrapper function removed later.
+$typePrints = $false
+try {
+    $tempBase = [string]$env:TEMP
+    if ($tempBase -eq '') { $tempBase = [string]$env:TMPDIR }
+    if ($tempBase -eq '') { $tempBase = [string]$env:HOME }
+    if ($tempBase -eq '') { $tempBase = [string]$env:USERPROFILE }
+    if ($tempBase -ne '') {
+        $probeFile = Join-Path -Path $tempBase -ChildPath ('uxprobe-' + [string]$PID + '.txt')
+        Set-Content -LiteralPath $probeFile -Value 'probe-line' -ErrorAction Stop
+        $typeOut = (@(& type $probeFile 2>&1) | Out-String)
+        if ($typeOut -match 'probe-line') { $typePrints = $true }
+        Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+    }
+} catch { $typePrints = $false }
+$mkdirFunction = $null -ne (Get-Command -Name 'mkdir' -CommandType Function -ErrorAction SilentlyContinue)
 $payload = @{
-    Threw      = $threw
-    ErrorIds   = $ids
-    UxLoaded   = $loaded
-    UxKeyCount = $keyCount
-    HasConfig  = $hasConfig
-    HasCaps    = $hasCaps
+    Threw         = $threw
+    ErrorIds      = $ids
+    UxLoaded      = $loaded
+    UxKeyCount    = $keyCount
+    HasConfig     = $hasConfig
+    HasCaps       = $hasCaps
+    FunctionNames = $functionNames
+    ActiveNames   = $activeNames
+    GatedNames    = $gatedNames
+    TypeAlias     = $typeAlias
+    TypePrints    = $typePrints
+    RmFunction    = $rmFunction
+    MkdirFunction = $mkdirFunction
 }
 'UXPROBE:' + ($payload | ConvertTo-Json -Compress)
 '@
@@ -746,6 +788,10 @@ Describe 'Core library and tokenizer' {
                     . $script:ArgsPath
                     $null = Get-UxCaps
                     $null = ConvertFrom-UxArgv -Tokens @('-rf', 'file')
+                    $null = Split-UxPowerShellStyleFlags -Tokens @('-r', '-WhatIf', 'file') -Command 'rm'
+                    $null = Assert-UxFlags -Argv (ConvertFrom-UxArgv -Tokens @('-r')) -Command 'rm' -Allowed @('r')
+                    $null = Get-UxLastFlag -Tokens @('-f', 'a.txt', '-n') -Names @('f', 'n')
+                    $null = Assert-UxRawFlags -Tokens @('-9', '1234') -Command 'kill' -Allowed @('HUP') -AllowNumericFlags
                     $null = Get-UxConfig -Path 'theme'
                     $null = Get-UxDefaultConfig
                     $null = ConvertTo-UxHashtable -InputObject ([pscustomobject]@{ a = [pscustomobject]@{ b = 1 } })
@@ -775,7 +821,7 @@ Describe 'Core library and tokenizer' {
             foreach ($key in @(
                     'Version', 'Esc', 'Home', 'InstallDir', 'Config', 'Caps', 'LoadMs',
                     'GitCache', 'AliasBackup', 'LastExit', 'LastOk', 'WrapperNames',
-                    'ShadowExtra', 'ProfileBlockVersion'
+                    'ShadowExtra', 'ProfileBlockVersion', 'GatedWrappers', 'ActiveWrappers'
                 )) {
                 $state.ContainsKey($key) | Should -BeTrue -Because ('the prompt and ux doctor read $global:Ux.' + $key)
             }
@@ -885,5 +931,509 @@ Describe 'Core library and tokenizer' {
             $parsed['Flags'].ContainsKey('Z') | Should -BeTrue
             @($parsed['Problems']).Count | Should -Be 0 -Because 'unknown flags are permissive by design'
         }
+    }
+
+    Describe 'Strict flag pre-pass (Split-UxPowerShellStyleFlags)' {
+
+        It 'removes -WhatIf before tokenizing and leaves other tokens untouched' {
+            $result = Split-UxPowerShellStyleFlags -Tokens @('-r', '-WhatIf', 'file.txt')
+
+            $result['WhatIf'] | Should -BeTrue
+            $result['WhatIfExplicit'] | Should -BeFalse
+            $result['Rejected'] | Should -Be ''
+            $result['Message'] | Should -Be '' -Because 'without -Command the caller composes the message'
+            @($result['Tokens']) -join ',' | Should -Be '-r,file.txt'
+        }
+
+        It 'removes the --dry-run, --whatif and mixed-case spellings too' {
+            $dry = Split-UxPowerShellStyleFlags -Tokens @('--dry-run', 'file.txt')
+            $dry['WhatIf'] | Should -BeTrue
+            @($dry['Tokens']) -join ',' | Should -Be 'file.txt'
+
+            $long = Split-UxPowerShellStyleFlags -Tokens @('-f', '--whatif', 'file.txt')
+            $long['WhatIf'] | Should -BeTrue
+            @($long['Tokens']) -join ',' | Should -Be '-f,file.txt'
+
+            $caps = Split-UxPowerShellStyleFlags -Tokens @('-WHATIF', '--DRY-RUN', 'file.txt')
+            $caps['WhatIf'] | Should -BeTrue -Because 'matching is case-insensitive, like the wrapper lookup'
+            @($caps['Tokens']) -join ',' | Should -Be 'file.txt'
+        }
+
+        It 'parses -WhatIf:$true and -WhatIf:$false as an explicit value' {
+            $on = Split-UxPowerShellStyleFlags -Tokens @('-WhatIf:$true', 'file.txt')
+            $on['WhatIf'] | Should -BeTrue
+            $on['WhatIfExplicit'] | Should -BeTrue
+            $on['Rejected'] | Should -Be ''
+            @($on['Tokens']) -join ',' | Should -Be 'file.txt'
+
+            $off = Split-UxPowerShellStyleFlags -Tokens @('-WhatIf:$false', 'file.txt')
+            $off['WhatIf'] | Should -BeFalse -Because 'an implementing wrapper acts on the parsed value'
+            $off['WhatIfExplicit'] | Should -BeTrue -Because 'a wrapper that does not implement -WhatIf must still see that it was given'
+        }
+
+        It 'rejects any other -WhatIf value with the token captured' {
+            $result = Split-UxPowerShellStyleFlags -Tokens @('file.txt', '-WhatIf:maybe')
+
+            $result['Rejected'] | Should -Be '-WhatIf:maybe'
+            $result['WhatIf'] | Should -BeFalse
+            $result['WhatIfExplicit'] | Should -BeFalse
+            @($result['Tokens']) -join ',' | Should -Be 'file.txt' -Because 'tokens seen before the offender are kept, scanning stops there'
+        }
+
+        It 'rejects the common parameters a wrapper cannot implement' {
+            foreach ($token in @(
+                    '-Confirm', '-Confirm:$false', '-Confirm:$true',
+                    '-Verbose', '-Verbose:$true', '-Debug', '-Debug:$false',
+                    '-ErrorAction', '-ErrorAction:Stop', '-WarningAction:SilentlyContinue',
+                    '-InformationAction', '-OutVariable', '-OutBuffer',
+                    '-PipelineVariable', '-ErrorVariable:err'
+                )) {
+                $result = Split-UxPowerShellStyleFlags -Tokens @($token, 'file.txt')
+                $result['Rejected'] | Should -Be $token -Because ('every common parameter is rejected as given: ' + $token)
+                $result['WhatIf'] | Should -BeFalse
+            }
+        }
+
+        It 'stops scanning at the first offender' {
+            $result = Split-UxPowerShellStyleFlags -Tokens @('-Confirm', '-Verbose', 'file.txt')
+            $result['Rejected'] | Should -Be '-Confirm'
+        }
+
+        It 'composes a ready-to-write message that names the command when -Command is given' {
+            $result = Split-UxPowerShellStyleFlags -Tokens @('-Confirm', 'file.txt') -Command 'rm'
+
+            $result['Message'] | Should -Not -BeNullOrEmpty
+            $result['Message'] | Should -Match 'rm'
+            $result['Message'] | Should -Match '-Confirm'
+            $result['Message'] | Should -Match 'not an advanced-function parameter'
+
+            $quiet = Split-UxPowerShellStyleFlags -Tokens @('-Confirm')
+            $quiet['Message'] | Should -Be '' -Because 'without -Command the caller composes one'
+        }
+
+        It 'does not strip or reject anything after the terminator' {
+            $result = Split-UxPowerShellStyleFlags -Tokens @('-r', '--', '-WhatIf', '-Confirm')
+
+            $result['WhatIf'] | Should -BeFalse -Because 'after -- the tokens are operands, not flags'
+            $result['Rejected'] | Should -Be ''
+            @($result['Tokens']) -join '|' | Should -Be '-r|--|-WhatIf|-Confirm'
+        }
+
+        It 'handles empty, null and scalar input without error' {
+            $threw = ''
+            $empty = $null
+            $noTokens = $null
+            $scalar = $null
+            try {
+                $empty = Split-UxPowerShellStyleFlags -Tokens @()
+                $noTokens = Split-UxPowerShellStyleFlags -Tokens $null
+                $scalar = Split-UxPowerShellStyleFlags -Tokens '-WhatIf'
+            }
+            catch { $threw = [string]$_.Exception.Message }
+            $threw | Should -BeNullOrEmpty
+
+            @($empty['Tokens']).Count | Should -Be 0
+            $empty['WhatIf'] | Should -BeFalse
+            $empty['Rejected'] | Should -Be ''
+            @($noTokens['Tokens']).Count | Should -Be 0
+            $scalar['WhatIf'] | Should -BeTrue -Because 'a single scalar token is accepted too'
+            @($scalar['Tokens']).Count | Should -Be 0
+        }
+    }
+
+    Describe 'Strict allowlist check (Assert-UxFlags)' {
+
+        It 'passes an argv that only uses allowed flags and value flags' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-rf', 'file.txt')
+            $check = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f')
+
+            $check['Ok'] | Should -BeTrue
+            $check['ExitCode'] | Should -Be 0
+            $check['Message'] | Should -Be ''
+        }
+
+        It 'rejects an unknown short flag with the usage message' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-Z', 'file.txt')
+            $check = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f')
+
+            $check['Ok'] | Should -BeFalse
+            $check['ExitCode'] | Should -Be 1
+            $check['Message'] | Should -Be "rm: unrecognized option '-Z'"
+        }
+
+        It 'rejects an unknown long flag and an unknown value flag' {
+            $long = Assert-UxFlags -Argv (ConvertFrom-UxArgv -Tokens @('--frobnicate', 'x')) -Command 'grep' -Allowed @('r', 'i')
+            $long['Ok'] | Should -BeFalse
+            $long['Message'] | Should -Be "grep: unrecognized option '-frobnicate'"
+
+            $value = Assert-UxFlags -Argv (ConvertFrom-UxArgv -Tokens @('-x', '1') -ValueFlags @('x')) -Command 'find' -ValueAllowed @('name')
+            $value['Ok'] | Should -BeFalse
+            $value['Message'] | Should -Be "find: unrecognized option '-x'"
+        }
+
+        It 'echoes the first tokenizer problem instead of hiding it' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-n') -ValueFlags @('n')
+            @($argv['Problems']).Count | Should -Be 1
+
+            $check = Assert-UxFlags -Argv $argv -Command 'head' -Allowed @('n') -ValueAllowed @('n')
+            $check['Ok'] | Should -BeFalse
+            $check['ExitCode'] | Should -Be 1
+            $check['Message'] | Should -Be 'head: option -n requires a value'
+        }
+
+        It 'accepts numeric flags only when -AllowNumericFlags is given' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-9', '1234')
+
+            $strict = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f')
+            $strict['Ok'] | Should -BeFalse
+            $strict['Message'] | Should -Be "rm: unrecognized option '-9'"
+
+            $signal = Assert-UxFlags -Argv $argv -Command 'kill' -Allowed @('HUP') -AllowNumericFlags
+            $signal['Ok'] | Should -BeTrue
+        }
+
+        It 'matches allowed names case-insensitively' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-R', 'dir')
+            $check = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f')
+            $check['Ok'] | Should -BeTrue -Because '-R and -r are the same key in the case-insensitive hashtable'
+
+            $valueCheck = Assert-UxFlags -Argv (ConvertFrom-UxArgv -Tokens @('-NAME', 'x') -ValueFlags @('NAME')) -Command 'find' -ValueAllowed @('name')
+            $valueCheck['Ok'] | Should -BeTrue
+        }
+
+        It 'appends the -Mutating suffix and honours a custom usage exit code' {
+            $argv = ConvertFrom-UxArgv -Tokens @('-Z', 'file.txt')
+
+            $mutating = Assert-UxFlags -Argv $argv -Command 'rm' -Allowed @('r', 'f') -Mutating
+            $mutating['Message'] | Should -Be "rm: unrecognized option '-Z' (nothing was changed)"
+
+            $exitTwo = Assert-UxFlags -Argv $argv -Command 'ls' -Allowed @('l') -UsageExitCode 2 -Mutating
+            $exitTwo['ExitCode'] | Should -Be 2
+            $exitTwo['Message'] | Should -Be "ls: unrecognized option '-Z' (nothing was changed)"
+
+            $clean = Assert-UxFlags -Argv (ConvertFrom-UxArgv -Tokens @('-r')) -Command 'rm' -Allowed @('r') -Mutating
+            $clean['Ok'] | Should -BeTrue
+            $clean['Message'] | Should -Be '' -Because 'the suffix belongs to a rejection, not to a pass'
+        }
+
+        It 'checks problems, then value flags, then flags - the first rule to fail wins' {
+            $valueFirst = @{
+                Flags      = [ordered]@{ z = $true }
+                Values     = [ordered]@{ x = '1' }
+                Positional = @()
+                Problems   = @()
+            }
+            $check = Assert-UxFlags -Argv $valueFirst -Command 'rm' -Allowed @('z')
+            $check['Ok'] | Should -BeFalse
+            $check['Message'] | Should -Be "rm: unrecognized option '-x'" -Because 'value flags are checked before flags'
+
+            $problemFirst = @{
+                Flags      = [ordered]@{ z = $true }
+                Values     = [ordered]@{}
+                Positional = @()
+                Problems   = @('option -n requires a value')
+            }
+            $check2 = Assert-UxFlags -Argv $problemFirst -Command 'rm' -Allowed @('z', 'n')
+            $check2['Ok'] | Should -BeFalse
+            $check2['Message'] | Should -Be 'rm: option -n requires a value' -Because 'a tokenizer problem beats an unknown flag'
+        }
+
+        It 'passes a null Argv without error' {
+            $threw = ''
+            $check = $null
+            try {
+                $check = Assert-UxFlags -Argv $null -Command 'rm' -Allowed @('r')
+            }
+            catch { $threw = [string]$_.Exception.Message }
+            $threw | Should -BeNullOrEmpty
+            $check['Ok'] | Should -BeTrue
+            $check['ExitCode'] | Should -Be 0
+        }
+    }
+
+    Describe 'Last-given flag (Get-UxLastFlag)' {
+
+        It 'returns the last-given name, so -f -n does not overwrite and -n -f does' {
+            (Get-UxLastFlag -Tokens @('-f', 'a.txt', '-n') -Names @('f', 'n')) | Should -Be 'n'
+            (Get-UxLastFlag -Tokens @('-n', 'a.txt', '-f') -Names @('f', 'n')) | Should -Be 'f'
+            (Get-UxLastFlag -Tokens @('-i', 'a.txt') -Names @('f', 'n', 'i')) | Should -Be 'i'
+        }
+
+        It 'scans clusters left to right' {
+            (Get-UxLastFlag -Tokens @('-nf', 'a.txt') -Names @('f', 'n')) | Should -Be 'f'
+            (Get-UxLastFlag -Tokens @('-rf', 'a.txt') -Names @('r', 'f')) | Should -Be 'f'
+            (Get-UxLastFlag -Tokens @('-fr', 'a.txt', '-n') -Names @('r', 'f', 'n')) | Should -Be 'n'
+        }
+
+        It 'maps long names through -AliasMap' {
+            $map = @{ force = 'f'; 'no-clobber' = 'n'; interactive = 'i' }
+            (Get-UxLastFlag -Tokens @('--force', 'a.txt', '--no-clobber') -Names @('f', 'n') -AliasMap $map) | Should -Be 'n'
+            (Get-UxLastFlag -Tokens @('-f', '--interactive') -Names @('f', 'i') -AliasMap $map) | Should -Be 'i'
+            (Get-UxLastFlag -Tokens @('--force') -Names @('f')) | Should -Be '' -Because 'without the alias map a long name is not a known flag'
+        }
+
+        It 'stops at the terminator and skips a lone dash and non-dash tokens' {
+            (Get-UxLastFlag -Tokens @('--', '-f') -Names @('f')) | Should -Be ''
+            (Get-UxLastFlag -Tokens @('-', '-f') -Names @('f')) | Should -Be 'f'
+            (Get-UxLastFlag -Tokens @('a.txt', 'b.txt') -Names @('f', 'n')) | Should -Be ''
+            (Get-UxLastFlag -Tokens @() -Names @('f')) | Should -Be ''
+        }
+
+        It 'matches case-insensitively' {
+            (Get-UxLastFlag -Tokens @('-F', '-N') -Names @('f', 'n')) | Should -Be 'n'
+            (Get-UxLastFlag -Tokens @('--FORCE') -Names @('f') -AliasMap @{ force = 'f' }) | Should -Be 'f'
+        }
+    }
+
+    Describe 'Raw allowlist check (Assert-UxRawFlags)' {
+
+        It 'accepts a lone - and a -- terminator with no allowed flags at all' {
+            $check = Assert-UxRawFlags -Tokens @('file.txt', '-', '--', '-looks-like-flag') -Command 'which' -Allowed @()
+            $check['Ok'] | Should -BeTrue
+            $check['ExitCode'] | Should -Be 0
+            $check['Message'] | Should -Be ''
+        }
+
+        It 'rejects an unknown flag with the usage message' {
+            $check = Assert-UxRawFlags -Tokens @('-a', 'name') -Command 'which' -Allowed @()
+            $check['Ok'] | Should -BeFalse
+            $check['ExitCode'] | Should -Be 1
+            $check['Message'] | Should -Be "which: unrecognized option '-a'"
+        }
+
+        It 'accepts allowed names case-insensitively and rejects unknown long names' {
+            $ok = Assert-UxRawFlags -Tokens @('-hup', '1234') -Command 'kill' -Allowed @('HUP', 'INT')
+            $ok['Ok'] | Should -BeTrue -Because '1234 is the PID, a plain positional'
+
+            $bad = Assert-UxRawFlags -Tokens @('--frobnicate') -Command 'kill' -Allowed @('HUP')
+            $bad['Ok'] | Should -BeFalse
+            $bad['Message'] | Should -Be "kill: unrecognized option '-frobnicate'"
+        }
+
+        It 'accepts numeric flags only with -AllowNumericFlags' {
+            $strict = Assert-UxRawFlags -Tokens @('-9', '1234') -Command 'kill' -Allowed @('HUP')
+            $strict['Ok'] | Should -BeFalse
+            $strict['Message'] | Should -Be "kill: unrecognized option '-9'"
+
+            $signal = Assert-UxRawFlags -Tokens @('-9', '1234') -Command 'kill' -Allowed @('HUP') -AllowNumericFlags
+            $signal['Ok'] | Should -BeTrue
+        }
+
+        It 'appends the -Mutating suffix and honours a custom usage exit code' {
+            $check = Assert-UxRawFlags -Tokens @('-Z', 'file.txt') -Command 'touch' -Allowed @() -UsageExitCode 1 -Mutating
+            $check['Ok'] | Should -BeFalse
+            $check['ExitCode'] | Should -Be 1
+            $check['Message'] | Should -Be "touch: unrecognized option '-Z' (nothing was changed)"
+        }
+
+        It 'handles empty and null input without error' {
+            $threw = ''
+            $empty = $null
+            $noTokens = $null
+            try {
+                $empty = Assert-UxRawFlags -Tokens @() -Command 'env' -Allowed @()
+                $noTokens = Assert-UxRawFlags -Tokens $null -Command 'env' -Allowed @()
+            }
+            catch { $threw = [string]$_.Exception.Message }
+            $threw | Should -BeNullOrEmpty
+            $empty['Ok'] | Should -BeTrue
+            $noTokens['Ok'] | Should -BeTrue
+        }
+    }
+}
+
+Describe 'Activation gate: native wins unless a wrapper is opted in' {
+
+    BeforeAll {
+        # Writes the opt-in setting the way config.json would carry it, and clears the
+        # cached decision so Get-UxActiveWrapperNames recomputes.
+        function script:Set-UxTestShadowSetting {
+            param($Value)
+            $config = $global:Ux['Config']
+            if (-not $config.ContainsKey('commands') -or -not ($config['commands'] -is [hashtable])) {
+                $config['commands'] = @{}
+            }
+            $config['commands']['shadow'] = $Value
+            $global:Ux['ActiveWrappers'] = $null
+        }
+    }
+
+    BeforeEach {
+        script:Restore-UxTestEnv
+        $script:GateInstallDir = Join-Path $TestDrive ('gate-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $null = New-Item -ItemType Directory -Force -Path $script:GateInstallDir
+        script:Set-UxTestEnv -Name 'UX_INSTALL_DIR' -Value $script:GateInstallDir
+        script:Set-UxTestEnv -Name 'UX_QUIET' -Value '1'
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value $null
+        script:Set-UxTestShadowSetting -Value ''
+    }
+
+    AfterEach {
+        $global:Ux['ActiveWrappers'] = $null
+        try { script:Set-UxTestShadowSetting -Value '' } catch { }
+        script:Restore-UxTestEnv
+    }
+
+    It 'activates exactly the twelve wrappers that displace nothing, and leaves rm native' {
+        $probe = script:Invoke-LoadProbe
+        $probe.Payload.Threw | Should -BeNullOrEmpty
+
+        $expected = @('ll', 'la', 'touch', 'grep', 'head', 'tail', 'wc', 'which', 'env', 'export', 'unset', 'unzip')
+        $actual = @($probe.Payload.FunctionNames)
+        (($actual | Sort-Object) -join ',') | Should -Be (($expected | Sort-Object) -join ',')
+        @($probe.Payload.ActiveNames).Count | Should -Be 12
+        $probe.Payload.RmFunction | Should -BeFalse -Because 'the stock Remove-Item alias must still win until rm is opted in'
+
+        foreach ($gated in @('ls', 'cd', 'mkdir', 'rm', 'mv', 'find', 'kill')) {
+            $actual | Should -Not -Contain $gated
+        }
+    }
+
+    It 'keeps the stock type alias in a default session' {
+        # Regression guard: removing the alias at snapshot time and only deleting our
+        # function later left `type file` resolving to nothing at all.
+        $probe = script:Invoke-LoadProbe
+        $probe.Payload.TypeAlias | Should -BeTrue
+    }
+
+    It 'keeps ll and la working when the ls wrapper is gated off' {
+        $probe = script:Invoke-LoadProbe
+        @($probe.Payload.FunctionNames) | Should -Contain 'll'
+        @($probe.Payload.FunctionNames) | Should -Contain 'la'
+
+        # Run it through the real profile in a child process: this test session only
+        # dot-sources the core and the tokenizer, so `ll` is not defined here.
+        $fixture = Join-Path $TestDrive ('llfix-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $null = New-Item -ItemType Directory -Force -Path $fixture
+        Set-Content -LiteralPath (Join-Path $fixture 'one.txt') -Value 'one'
+
+        $runnerPath = Join-Path $TestDrive ('ll-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+        $runner = @'
+param([string]$Root, [string]$Target)
+$ErrorActionPreference = 'Continue'
+. (Join-Path $Root 'profile/profile.ps1')
+ll $Target
+'@
+        Set-Content -LiteralPath $runnerPath -Value $runner -Encoding ASCII
+        $exe = script:Get-HostExecutable
+        $text = (@(& $exe -NoProfile -File $runnerPath -Root $script:Root -Target $fixture 2>&1) | Out-String)
+        $text | Should -Match 'one\.txt' -Because 'll calls Invoke-UxLs directly, so gating the ls wrapper off must not break it'
+    }
+
+    It 'activates all nineteen wrappers and un-shadows the extras with UX_SHADOW=all' {
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'all'
+        $probe = script:Invoke-LoadProbe
+        $probe.Payload.Threw | Should -BeNullOrEmpty
+        @($probe.Payload.FunctionNames).Count | Should -Be 19
+        @($probe.Payload.ActiveNames).Count | Should -Be 19
+        $probe.Payload.RmFunction | Should -BeTrue
+        $probe.Payload.TypeAlias | Should -BeFalse -Because '"all" opts into the alias un-shadowing as well'
+    }
+
+    It 'activates only the named gated wrappers with UX_SHADOW=rm,mv' {
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'rm,mv'
+        $probe = script:Invoke-LoadProbe
+        $names = @($probe.Payload.FunctionNames)
+        $names | Should -Contain 'rm'
+        $names | Should -Contain 'mv'
+        $names | Should -Not -Contain 'ls'
+        $names.Count | Should -Be 14
+        $probe.Payload.TypeAlias | Should -BeTrue
+    }
+
+    It 'partitions WrapperNames into gated and active' {
+        $active = @(Get-UxActiveWrapperNames)
+        $gated = @($global:Ux['GatedWrappers'])
+        $all = @($global:Ux['WrapperNames'])
+        ($active.Count + $gated.Count) | Should -Be $all.Count
+        $active.Count | Should -Be 12
+        $gated.Count | Should -Be 7
+        foreach ($name in $gated) { $active | Should -Not -Contain $name -Because 'a gated wrapper is inactive unless opted in' }
+        foreach ($name in $active) { $all | Should -Contain $name }
+    }
+
+    It 'tolerates whitespace, case and duplicates in the selection' {
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value ' RM , mv ,rm ,, '
+        $active = @(Get-UxActiveWrapperNames)
+        $active | Should -Contain 'rm'
+        $active | Should -Contain 'mv'
+        @($active | Where-Object { $_ -eq 'rm' }).Count | Should -Be 1
+    }
+
+    It 'ignores unknown names without throwing' {
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'rm,nosuchcommand'
+        $threw = ''
+        $active = @()
+        try { $active = @(Get-UxActiveWrapperNames) } catch { $threw = [string]$_.Exception.Message }
+        $threw | Should -BeNullOrEmpty
+        $active | Should -Contain 'rm'
+        $active | Should -Not -Contain 'nosuchcommand'
+    }
+
+    It 'reads commands.shadow from config and lets UX_SHADOW override it' {
+        script:Set-UxTestShadowSetting -Value 'rm'
+        @(Get-UxActiveWrapperNames) | Should -Contain 'rm'
+
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'mv'
+        $global:Ux['ActiveWrappers'] = $null
+        $active = @(Get-UxActiveWrapperNames)
+        $active | Should -Contain 'mv'
+        $active | Should -Not -Contain 'rm' -Because 'the environment variable overrides the file for one session'
+    }
+
+    It 'degrades a wrong-typed commands.shadow to native-wins' {
+        script:Set-UxTestShadowSetting -Value 42
+        $threw = ''
+        $active = @()
+        try { $active = @(Get-UxActiveWrapperNames) } catch { $threw = [string]$_.Exception.Message }
+        $threw | Should -BeNullOrEmpty
+        @($active).Count | Should -Be 12 -Because 'a bad config value must never throw at load nor activate anything'
+    }
+
+    It 'treats an empty UX_SHADOW as unset' {
+        script:Set-UxTestShadowSetting -Value 'rm'
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value ''
+        @(Get-UxActiveWrapperNames) | Should -Contain 'rm' -Because 'an empty override falls back to the file'
+    }
+
+    It 'returns un-shadow names only when they were requested' {
+        @(Get-UxUnshadowNames).Count | Should -Be 0
+
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'curl'
+        @(Get-UxUnshadowNames) | Should -Contain 'curl'
+        @(Get-UxUnshadowNames) | Should -Not -Contain 'type'
+
+        script:Set-UxTestEnv -Name 'UX_SHADOW' -Value 'all'
+        @(Get-UxUnshadowNames).Count | Should -Be 3
+    }
+
+    It 'caches the computed set in $global:Ux' {
+        $global:Ux['ActiveWrappers'] = @('rm')
+        ((@(Get-UxActiveWrapperNames)) -join ',') | Should -Be 'rm' -Because '$null means "not computed yet" while a value is authoritative'
+        $global:Ux['ActiveWrappers'] = $null
+    }
+
+    It 'keeps the stock type command able to print a file in a default session' {
+        # The alias must exist AND still resolve to something that prints: deleting the
+        # alias at snapshot time and removing only the wrapper function left `type file`
+        # with no target at all.
+        $probe = script:Invoke-LoadProbe
+        $probe.Payload.TypeAlias | Should -BeTrue
+        $probe.Payload.TypePrints | Should -BeTrue -Because 'type <file> must still work in a native-wins session'
+    }
+
+    It 'leaves the built-in mkdir function in place on Windows PowerShell 5.1' -Skip:(-not ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSVersion.Major -lt 6)) {
+        $probe = script:Invoke-LoadProbe
+        $probe.Payload.MkdirFunction | Should -BeTrue -Because '5.1 implements mkdir as a function, and the gate must not delete it'
+        $probe.Payload.FunctionNames | Should -Not -Contain 'mkdir'
+    }
+
+    It 'treats a space-separated selection like a comma-separated one' {
+        # `ux config set commands.shadow rm,mv` arrives as an array which the CLI joins
+        # with spaces, so the file can legitimately contain "rm mv".
+        script:Set-UxTestShadowSetting -Value 'rm mv'
+        $active = @(Get-UxActiveWrapperNames)
+        $active | Should -Contain 'rm'
+        $active | Should -Contain 'mv'
     }
 }
