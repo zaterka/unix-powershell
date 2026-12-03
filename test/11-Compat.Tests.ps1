@@ -395,6 +395,32 @@ Describe 'Constraint: CI runs the blocking three-leg matrix' {
         $runsOn.Count | Should -Be 1 -Because 'the job must follow matrix.os instead of a hardcoded runner'
     }
 
+    It 'has a workflow-syntax gate of its own' {
+        # An invalid workflow file makes GitHub reject the whole workflow: the run dies in
+        # 0s and there are no logs to read (that is how a step-level `shell:` expression
+        # with the matrix context slipped through once). Guard the gate itself.
+        $ciText = ($script:CiLines -join "`n")
+        $ciText | Should -Match 'actionlint' -Because 'workflow syntax is not covered by Pester'
+    }
+
+    It 'never puts a matrix expression in a step-level shell' {
+        # The matrix context is available in jobs.<id>.defaults.run but NOT in a step's
+        # shell key; using it there invalidates the file. Exactly one such line is
+        # allowed, and it must live under defaults.
+        $matrixShellLines = @($script:CiLines | Where-Object { $_ -match '^\s*shell:\s*\$\{\{\s*matrix' })
+        $matrixShellLines.Count | Should -Be 1
+        $index = -1
+        for ($i = 0; $i -lt $script:CiLines.Count; $i++) {
+            if ($script:CiLines[$i] -match '^\s*shell:\s*\$\{\{\s*matrix') { $index = $i }
+        }
+        $index | Should -BeGreaterThan 0
+        $defaultsAbove = $false
+        for ($i = 0; $i -lt $index; $i++) {
+            if ($script:CiLines[$i] -match '^\s*defaults:\s*$') { $defaultsAbove = $true }
+        }
+        $defaultsAbove | Should -BeTrue -Because 'the only matrix shell must be the defaults.run default'
+    }
+
     It 'targets the Windows runner exactly twice (one row per shell) and a Linux runner at least once' {
         if (-not $script:CiLines) {
             Set-ItResult -Skipped -Because '.github/workflows/test.yml is not in this checkout'

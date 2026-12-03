@@ -27,11 +27,17 @@ jobs:
           - { os: windows-latest, label: windows-powershell-5.1, shell: powershell }
           - { os: windows-latest, label: windows-pwsh-7, shell: pwsh }
           - { os: ubuntu-latest, label: ubuntu-pwsh-7, shell: pwsh }
+    # The shell is chosen per leg through defaults.run, NOT through a per-step
+    # `shell:` key: the matrix context is unavailable in a step's shell (GitHub
+    # rejects the whole workflow file, and the run fails in 0s), but it IS
+    # available in jobs.<id>.defaults.run. Verified with actionlint.
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Show PowerShell version
-        shell: ${{ matrix.shell }}
         run: $PSVersionTable | Out-String | Write-Host
 
       # The pwsh legs ship TLS 1.2, the NuGet provider and a trusted PSGallery.
@@ -39,7 +45,6 @@ jobs:
       # download anything, so this step only runs on that leg.
       - name: Bootstrap module installation for Windows PowerShell 5.1
         if: ${{ matrix.shell == 'powershell' }}
-        shell: ${{ matrix.shell }}
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser
@@ -50,12 +55,10 @@ jobs:
 
       # -SkipPublisherCheck is required to replace the inbox Pester 3.4 on 5.1.
       - name: Install Pester
-        shell: ${{ matrix.shell }}
         run: |
           Install-Module Pester -Scope CurrentUser -RequiredVersion 5.7.1 -Force -SkipPublisherCheck -ErrorAction Stop
 
       - name: Run Pester suite
-        shell: ${{ matrix.shell }}
         run: ./test/Run-Tests.ps1 -CI
 
   ascii-guard:
@@ -75,3 +78,18 @@ jobs:
             exit 1
           fi
           echo "all text files are pure ASCII"
+
+  actionlint:
+    # Guards against the failure mode that cannot be caught by the suite: an invalid
+    # workflow file makes GitHub reject the whole workflow, and the run fails in 0s
+    # with no logs to read. This is how `shell: ${{ matrix.shell }}` on a step was
+    # found - the matrix context is not available there.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint every workflow file
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -color .github/workflows/*.yml
