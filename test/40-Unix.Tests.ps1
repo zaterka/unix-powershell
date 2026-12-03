@@ -164,9 +164,11 @@ BeforeAll {
 
     function script:Remove-UxUnixLink {
         # Removes a link (never -Recurse: that is the very thing the code under
-        # test must not do to a reparse point).
+        # test must not do to a reparse point). An empty path is a no-op, so cleanup
+        # still works when a fixture could not create its link.
         param([string]$LinkPath)
-        Remove-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $LinkPath -or $LinkPath -eq '') { return }
+        try { Remove-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     function script:Restore-UxUnixState {

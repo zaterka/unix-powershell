@@ -152,8 +152,18 @@ $wrapperNames = @('ls', 'll', 'la', 'cd', 'touch', 'mkdir', 'rm', 'mv', 'grep', 
     'head', 'tail', 'wc', 'which', 'env', 'export', 'unset', 'kill', 'unzip')
 $functionNames = @()
 foreach ($wrapperName in $wrapperNames) {
-    $found = Get-Command -Name $wrapperName -ErrorAction SilentlyContinue
-    if ($null -ne $found -and [string]$found.CommandType -eq 'Function') { $functionNames += $wrapperName }
+    $found = Get-Command -Name $wrapperName -CommandType Function -ErrorAction SilentlyContinue
+    if ($null -eq $found) { continue }
+    # Only OUR wrapper counts. Windows PowerShell 5.1 defines mkdir as a built-in
+    # function; the gate restores it, and counting it would make every expectation
+    # host-dependent. Ownership is the same test the profile uses: the scriptblock's
+    # file lives under the install root.
+    $ownedByProfile = $false
+    try {
+        $file = [string]$found.ScriptBlock.File
+        if ($file -ne '' -and $Root -ne '' -and $file.StartsWith($Root, 'OrdinalIgnoreCase')) { $ownedByProfile = $true }
+    } catch { $ownedByProfile = $false }
+    if ($ownedByProfile) { $functionNames += $wrapperName }
 }
 $activeNames = $null
 $gatedNames = @()
