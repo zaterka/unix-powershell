@@ -1,6 +1,6 @@
-# unix-powershell
-
-*When life throws you Windows, make a Unix shell out of it.*
+<h1 align="center">
+  <img src="docs/assets/unix-powershell-logo.jpeg" alt="unix-powershell - When life throws you Windows, make a Unix shell out of it." width="480">
+</h1>
 
 Unix-style commands and a git-aware prompt for Windows PowerShell - installed in one command,
 into your own profile, with **no administrator rights and no dependencies**.
