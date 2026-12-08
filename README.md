@@ -1,5 +1,7 @@
 # unix-powershell
 
+*When life throws you Windows, make a Unix shell out of it.*
+
 Unix-style commands and a git-aware prompt for Windows PowerShell - installed in one command,
 into your own profile, with **no administrator rights and no dependencies**.
 
@@ -55,7 +57,7 @@ That is the whole list. Specifically **not** required:
 Pinned to a tag, run from any shell:
 
 ```powershell
-powershell -NoProfile -Command "iwr https://raw.githubusercontent.com/zaterka/unix-powershell/v0.1.0/install.ps1 -UseBasicParsing | iex"
+powershell -NoProfile -Command "iwr https://raw.githubusercontent.com/zaterka/unix-powershell/v0.2.0/install.ps1 -UseBasicParsing | iex"
 ```
 
 `-NoProfile` is deliberate: it keeps a half-loaded profile from being involved in its own
@@ -408,7 +410,7 @@ every other scope - including `-ExecutionPolicy` on the command line.
 bootstrap always works:
 
 ```powershell
-powershell -NoProfile -Command "iwr https://raw.githubusercontent.com/zaterka/unix-powershell/v0.1.0/install.ps1 -UseBasicParsing | iex"
+powershell -NoProfile -Command "iwr https://raw.githubusercontent.com/zaterka/unix-powershell/v0.2.0/install.ps1 -UseBasicParsing | iex"
 ```
 
 That installs the files, but the profile block is still an unsigned script. To let it load, trust a

@@ -122,7 +122,7 @@ BeforeAll {
     . $script:EntryPoint
 
     $script:UxState = Get-UxState
-    $script:UxVersion = '0.1.0'
+    $script:UxVersion = '0.2.0'
     if ($null -ne $script:UxState -and $script:UxState.ContainsKey('Version')) {
         $script:UxVersion = [string]$script:UxState['Version']
     }
@@ -309,6 +309,92 @@ Describe 'ux management command (isolated install under TestDrive)' {
             $lines = @(ux version 6>&1 | ForEach-Object { [string]$_ })
             $global:LASTEXITCODE | Should -Be 0
             (($lines -join "`n").Contains('installDir')) | Should -BeTrue
+        }
+    }
+
+    Context 'ux complain (hidden easter egg)' {
+        # complain is deliberately absent from $script:UxVerbs (hidden: not in ux help, not
+        # in tab completion, not in the README), so the visibility test below asserts
+        # absence rather than presence - a future contributor "fixing" it into the table
+        # must fail this test and make the visibility decision consciously again.
+
+        It 'prints exactly one shipped line and exits 0' {
+            $result = script:Invoke-TestUx -Tokens @('complain')
+            $result.ExitCode | Should -Be 0
+            @($result.Lines).Count | Should -Be 1 -Because 'the verb prints one plain line, not a report'
+            $allowed = @(@($script:UxComplaints) + @($script:UxComplainFallback))
+            ($allowed -contains $result.Text) | Should -BeTrue -Because ('the printed line must come from the shipped set, got: ' + [string]$result.Text)
+        }
+
+        It 'ignores extra arguments and flags (random only, no options)' {
+            $result = script:Invoke-TestUx -Tokens @('complain', '-All', 'extra')
+            $result.ExitCode | Should -Be 0
+            @($result.Lines).Count | Should -Be 1 -Because 'the verb is random-only: extra tokens must not add output or an error'
+            $allowed = @(@($script:UxComplaints) + @($script:UxComplainFallback))
+            ($allowed -contains $result.Text) | Should -BeTrue -Because ('the printed line must come from the shipped set, got: ' + [string]$result.Text)
+        }
+
+        It 'stays hidden from ux help, the verb table and the README' {
+            # Count first: a missing constant would make every visibility assertion below
+            # pass vacuously (an absent verb "cannot leak" from an absent table).
+            # 24 is intentionally hard-coded: adding or removing a joke must be a conscious
+            # edit that updates this number and keeps $script:UxComplaints in sync.
+            @($script:UxComplaints).Count | Should -Be 24 -Because 'a missing constant would make every assertion in this test pass vacuously'
+            $help = script:Invoke-TestUx -Tokens @('help')
+            $help.ExitCode | Should -Be 0
+            $help.Text.Contains('complain') | Should -BeFalse -Because 'the easter egg is deliberately not in ux help'
+            $leaked = @()
+            foreach ($entry in @($script:UxVerbs)) {
+                $name = [string]$entry['Verb']
+                if ($name -eq 'complain') { $leaked += $name }
+            }
+            ($leaked -join ', ') | Should -Be '' -Because 'complain must stay out of the verb table, or tab completion would expose it'
+            $readmePath = Join-Path $script:Root 'README.md'
+            Test-Path -LiteralPath $readmePath | Should -BeTrue -Because 'a missing README must not make the visibility check pass silently'
+            $readmeText = [string](Get-Content -LiteralPath $readmePath -Raw -ErrorAction SilentlyContinue)
+            $readmeText.Contains('complain') | Should -BeFalse -Because 'the easter egg is deliberately not documented in the README'
+        }
+
+        It 'ships only printable ASCII lines of at most 120 characters' {
+            # Non-vacuity first: iterating an empty (or missing) constant proves nothing.
+            @($script:UxComplaints).Count | Should -BeGreaterThan 0 -Because 'an empty constant would make every check below pass vacuously'
+            $offenders = @()
+            foreach ($line in @($script:UxComplaints)) {
+                $text = [string]$line
+                # \A and \z are strict anchors: $ would also match before a trailing
+                # newline, letting a two-line "line" through.
+                if (($text -notmatch '\A[\x20-\x7e]{1,120}\z') -or ($text -ne $text.Trim()) -or $text.Contains('  ')) {
+                    $offenders += $text
+                }
+            }
+            # Count, not the joined text: an offending EMPTY line joins to '' and would
+            # make a -join comparison pass.
+            $offenders.Count | Should -Be 0 -Because ('offending lines (not printable ASCII, over 120 chars, with leading/trailing whitespace, or with doubled spaces): ' + ($offenders -join ' | '))
+        }
+
+        It 'shuffles: repeated calls do not always return the same line' {
+            # Each invocation runs the full ux pipeline, so 30 calls is already slow on the
+            # slowest CI leg; with 24 shipped lines the false-failure chance is negligible
+            # (about 24^-29), and repeats are allowed by the contract.
+            if ($null -eq (Get-Command -Name 'Get-Random' -ErrorAction SilentlyContinue)) {
+                Set-ItResult -Skipped -Because 'Get-Random is not available in this host'
+                return
+            }
+            $observed = @{}
+            for ($i = 0; $i -lt 30; $i++) {
+                $result = script:Invoke-TestUx -Tokens @('complain')
+                $observed[[string]$result.Text] = $true
+            }
+            $distinct = @($observed.Keys).Count
+            $distinct | Should -BeGreaterThan 1 -Because ('30 calls produced only ' + $distinct + ' distinct line(s): ' + ((@($observed.Keys) | Sort-Object) -join ' | '))
+        }
+
+        It 'leaves the exit code at 0 and never prints the unknown-verb banner' {
+            # The capture helper does not reset $global:LASTEXITCODE after the call, so it
+            # still holds whatever ux set for the verb above.
+            $result = script:Invoke-TestUx -Tokens @('complain')
+            $global:LASTEXITCODE | Should -Be 0 -Because 'ux sets the exit code itself; falling through to the unknown-verb branch would leave 2'
+            $result.Text.Contains('unknown verb') | Should -BeFalse -Because 'complain must be dispatched as a real verb, not land on the unknown-verb banner'
         }
     }
 

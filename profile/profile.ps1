@@ -292,7 +292,7 @@ try {
         $uxElapsedMs = 0
     }
 
-    $uxVersion = '0.1.0'
+    $uxVersion = '0.2.0'
     $uxState = Get-Variable -Name 'Ux' -Scope Global -ErrorAction SilentlyContinue
     if ($null -ne $uxState -and $uxState.Value -is [hashtable]) {
         try {

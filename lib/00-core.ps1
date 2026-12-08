@@ -860,7 +860,7 @@ function Restore-UxShadowedCommands {
 # Global state (created on load; Initialize-UxConfig / Initialize-UxCaps refine it).
 # ---------------------------------------------------------------------------
 $global:Ux = @{
-    Version             = '0.1.0'
+    Version             = '0.2.0'
     Esc                 = [string][char]27
     Home                = (Get-UxHome)
     InstallDir          = (Get-UxInstallDir)
@@ -887,7 +887,7 @@ $global:Ux = @{
     # through UX_SHADOW / commands.shadow (PLAN-HARDENING.md section 20).
     GatedWrappers       = @('ls', 'cd', 'mkdir', 'rm', 'mv', 'find', 'kill')
     ActiveWrappers      = $null
-    ProfileBlockVersion = '0.1.0'
+    ProfileBlockVersion = '0.2.0'
 }
 
 # ---------------------------------------------------------------------------

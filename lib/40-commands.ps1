@@ -10,7 +10,7 @@
 # Verbs (PLAN.md 5.5):
 #   help, version, doctor [-Json], verify, activation, theme [list|show|set <name>],
 #   config [path|edit|get <key>|set <key> <value>], reload, update [-Check],
-#   disable, enable, restore-aliases, uninstall [-Force]
+#   disable, enable, restore-aliases, uninstall [-Force], complain (hidden easter egg)
 #
 # Rules honoured here:
 #   * Pure ASCII, Windows PowerShell 5.1 syntax, no .NET statics, no Add-Type,
@@ -20,11 +20,15 @@
 #   * Every cross-module call is guarded by Get-Command, so this file still works when a
 #     sibling module is missing (ux.ps1 recovery mode, partial installs, unit tests).
 #   * Constants live in exactly one place: $script:UxThemes, $script:UxRuntimeFiles,
-#     $script:UxVerbs. Nothing else re-lists theme names or runtime files.
+#     $script:UxVerbs, $script:UxComplaints, $script:UxComplainFallback. Nothing else
+#     re-lists theme names, runtime files or complaint lines.
 #   * The only function defined here is `ux`. Its helpers are local scriptblocks, so no
 #     bare helper name can shadow a user command.
 #   * `ux trust` is deliberately NOT implemented (certificate work is out of scope; the
 #     README documents the manual procedure instead).
+#   * `complain` is deliberately absent from $script:UxVerbs so it never appears in
+#     `ux help`, tab completion or the README. This is intentional: do not "fix" it into
+#     the help table.
 #
 # Exit codes: 0 success, 1 failed check or error, 2 unknown verb.
 #
@@ -44,6 +48,40 @@ $script:UxThemeNotes = @{
     'blocks'   = 'reverse-video segments joined by >  - high visibility'
     'two-line' = 'dim path line, then a $ line  - long paths, short prompt'
 }
+
+# Hidden easter egg verb: `ux complain` prints one random line from this set. Content
+# rules: printable ASCII only, at most 120 characters per line, one line, sarcastic but
+# not hostile. Deliberately NOT listed in $script:UxVerbs (see the header rules above).
+$script:UxComplaints = @(
+    'Microsoft once wrote memos on how to defeat open source. The memos are a Wikipedia page now, and Linux ships in Windows.'
+    'Open source was called a cancer in 2001. Now it ships as an optional Windows feature you enable from Settings.'
+    'Embrace, extend, extinguish - rebranded as "integration", and now with a per-seat pricing tier.'
+    'Microsoft did not invent open source. It did spend a decade discovering it could not be licensed away.'
+    'Windows has had two settings apps since 2015. Both are official. Neither has the setting you want.'
+    'Notepad got tabs in 2023, so the backlog is down to a mere 38 years.'
+    'The Start menu searches the web before it searches your own disk. Search is a journey, not a result.'
+    'The path limit is 260 characters and one of the folders that ate them was called "Documents and Settings".'
+    'Windows hides file extensions so that report.txt.exe looks trustworthy. That is not a bug, it is UX.'
+    'UAC asks for permission with the urgency of a form letter, always in the middle of something else.'
+    'The registry: one shared tree for every application''s settings, curated since 1992, searchable by nobody.'
+    'Windows 11 rejects PCs without TPM 2.0, then ships a browser you cannot remove outside the EU. One of those is security.'
+    'Ctrl+Alt+Del exists so no program can fake the login prompt. It worked, and it is still the login prompt.'
+    'Nobody on your team chose Windows. A licence agreement did, governance approved it, and you inherited it.'
+    'Adoption plan: management signs, governance approves, security reviews, and the developers find out on Monday.'
+    'Your laptop is locked down by GPO. Your build pipeline is not. Only one of those is called "supported".'
+    'The enterprise tier includes dashboards, telemetry and a support contract. You get a ticket queue.'
+    '"Company standard" has never once referred to the thing that works.'
+    'Windows Update: the nightly ritual where the machine reboots to finish installing an earlier reboot.'
+    '''Your PC ran into a problem and needs to restart'' - Windows never met a problem it could not reboot into a larger one.'
+    '"Getting your PC ready" - it has said that for forty minutes, and the PC was ready when you bought it.'
+    'Windows 8 shipped a charm bar so intuitive that a tutorial was mandatory, then removed it. Growth.'
+    'Microsoft is one of the top contributors to the Linux kernel now. Somebody had to make Windows usable.'
+    'WSL runs Linux on Windows, so you can escape Windows from inside Windows. Inception, but with apt.'
+)
+
+# Last-resort line, used only when the list above is empty or unavailable. It is a named
+# constant so the tests can assert membership without duplicating the literal.
+$script:UxComplainFallback = 'Windows: still the only operating system where the reboot is a feature of the update.'
 
 # Runtime files as installed under the install directory (relative, forward slashes).
 # tools/New-Manifest.ps1 ships exactly this set; `ux verify` uses it for presence checks
@@ -2427,6 +2465,38 @@ function ux {
                 $exitCode = 1
             }
         }
+    }
+
+    elseif ($verb -eq 'complain') {
+        # Hidden easter egg. No flags, no arguments, no state: one random line, exit 0.
+        # $getScriptVar is the same mechanism `UxVerbs` uses, so a promoted function
+        # (ux reload) and a partially loaded profile both still find the list.
+        $list = @()
+        try { $list = @(& $getScriptVar 'UxComplaints') } catch { $list = @() }
+
+        $line = ''
+        if ($list.Count -gt 0) {
+            $pick = $null
+            try { $pick = Get-Random -ErrorAction Stop -InputObject $list } catch { $pick = $null }
+            # Get-Random throws on an empty list and can hand back an empty pick; the
+            # count guard keeps $list[0] in range, the value check catches an empty pick.
+            if ($null -eq $pick -or [string]$pick -eq '') { $pick = [string]$list[0] }
+            $line = [string]$pick
+        }
+        if ($line -eq '') {
+            try { $line = [string](& $getScriptVar 'UxComplainFallback') } catch { $line = '' }
+        }
+        if ($line -eq '') {
+            # A damaged install can leave both the list and the fallback constant
+            # unavailable. No joke text is duplicated here: this is a diagnostic, and it
+            # keeps the promise that the verb never prints a blank line or an error.
+            $line = 'complain: the line list did not load in this session (start a new shell, or run: ux reload)'
+        }
+
+        # Deviation from the other verbs on purpose: no blank line above/below. A joke
+        # framed like a report stops reading like a joke.
+        Write-Host $line
+        $exitCode = 0
     }
 
     elseif ($verb -eq 'uninstall') {

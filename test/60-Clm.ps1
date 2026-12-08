@@ -190,6 +190,29 @@ catch {
 }
 Write-Check -Name 'ux doctor runs without throwing' -Passed ([string]::IsNullOrEmpty($doctorError)) -Detail $doctorError
 
+# ux complain must survive CLM too: Get-Random + Write-Host only, one line, exit code 0.
+$complainError = ''
+$complainLines = @()
+$complainExit = $null
+try {
+    $global:LASTEXITCODE = -1
+    $complainLines = @(@(ux complain 6>&1) | ForEach-Object { [string]$_ })
+    $complainExit = $global:LASTEXITCODE
+}
+catch {
+    $complainError = $_.Exception.Message
+}
+Write-Check -Name 'ux complain runs without throwing' -Passed ([string]::IsNullOrEmpty($complainError)) -Detail $complainError
+$complainOneLine = ($complainLines.Count -eq 1) -and ($complainLines[0].Trim().Length -gt 0)
+$complainAscii = $true
+foreach ($line in $complainLines) {
+    foreach ($ch in $line.ToCharArray()) {
+        if ([int]$ch -gt 126) { $complainAscii = $false }
+    }
+}
+Write-Check -Name 'ux complain prints exactly one non-empty ASCII line' -Passed ($complainOneLine -and $complainAscii) -Detail ('line count: {0}, ascii: {1}' -f $complainLines.Count, $complainAscii)
+Write-Check -Name 'ux complain leaves LASTEXITCODE at 0' -Passed ($complainExit -eq 0) -Detail ('LASTEXITCODE: {0}' -f $complainExit)
+
 Write-Host ''
 if ($script:Failures -gt 0) {
     Write-Host ("RESULT: FAILED - {0} of {1} checks failed" -f $script:Failures, $script:Checks) -ForegroundColor Red

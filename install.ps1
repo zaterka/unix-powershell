@@ -103,7 +103,7 @@ param(
 # authoritative for the installed files and for the profile block delimiters; this
 # pin only decides which tag the manifest itself is fetched from.
 # ---------------------------------------------------------------------------------
-$script:UxVersion = '0.1.0'
+$script:UxVersion = '0.2.0'
 $script:UxRepoTail = 'zaterka/unix-powershell'
 $script:UxRawBase = 'https://raw.githubusercontent.com/' + $script:UxRepoTail
 $script:UxTag = 'v' + $script:UxVersion
